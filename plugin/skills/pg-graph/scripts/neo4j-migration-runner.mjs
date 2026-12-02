@@ -1,12 +1,14 @@
 import { createHash, randomUUID } from "node:crypto";
+import { constants } from "node:fs";
 import {
+  access,
   chmod,
-  copyFile,
   lstat,
   mkdir,
   open,
   readFile,
   readdir,
+  realpath,
   rename,
   stat,
   unlink,
@@ -40,7 +42,6 @@ const CHECK_STATUSES = new Set([
   "not-run",
   "unknown",
 ]);
-const SUCCESS_OUTCOMES = new Set(["pass", "passed", "success", "succeeded", "complete", "completed", "ready"]);
 const FAILURE_OUTCOMES = new Set(["fail", "failed", "error", "blocked"]);
 const INCOMPLETE_OUTCOMES = new Set(["incomplete", "partial", "running", "pending", "unknown", "unavailable"]);
 const SECRET_KEYS = new Set([
@@ -72,10 +73,10 @@ const CONNECTION_PATTERN =
 const SECRET_PATTERN =
   /\b(password|passwd|pwd|secret|token|api[_-]?key|client[_-]?secret)[ \t]*[:=][ \t]*([^\s,;]+)/gi;
 const JOB_ID_PATTERN =
-  /\b[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b/i;
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const PROPOSAL_REF_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*@[1-9][0-9]*$/;
 const TRANSIENT_RENAME_CODES = new Set(["EPERM", "EACCES"]);
-const APPROVAL_VERSION = 1;
+const APPROVAL_VERSION = 2;
 
 function requiredString(value, label) {
   if (typeof value !== "string" || !value.trim()) {
@@ -306,7 +307,12 @@ function relativeArtifact(workspace, file) {
   return path.relative(path.resolve(workspace), file).replaceAll("\\", "/");
 }
 
-async function pathFingerprint(value) {
+function isWithin(parent, child) {
+  const relative = path.relative(parent, child);
+  return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
+}
+
+async function pathFingerprint(value, workspace) {
   if (!value) return null;
   const resolved = path.resolve(value);
   let metadata = "missing";
@@ -318,6 +324,7 @@ async function pathFingerprint(value) {
         for (const entry of await readdir(directory, { withFileTypes: true })) {
           if (entry.name === ".git") continue;
           const absolute = path.join(directory, entry.name);
+          if (workspace && isWithin(path.resolve(workspace), absolute)) continue;
           const relative = path.relative(resolved, absolute).replaceAll("\\", "/");
           if (entry.isDirectory()) {
             entries.push(`directory:${relative}`);
@@ -359,18 +366,23 @@ function bindingFor(state, gate, proposalRefs = [], current = {}) {
     jobDigest: current.jobDigest ?? state.jobDigest,
     mappingFingerprint: state.fingerprints.mapping,
   };
-  if (gate === "pilot-write") base.readinessDigest = state.readiness?.evidenceDigest ?? null;
+  if (gate === "pilot-write") {
+    base.readinessDigest = state.readiness?.evidenceDigest ?? null;
+    base.pilotJobDigest = current.pilotJobDigest ?? state.pilotJobDigest ?? null;
+  }
   if (gate === "production-write") {
     base.readinessDigest = state.readiness?.evidenceDigest ?? null;
     base.pilotEvidenceDigest = state.pilot?.evidenceDigest ?? null;
   }
   if (gate === "application-change") base.proposals = proposalDigestMap(state, proposalRefs);
   if (gate === "cutover") {
+    base.run = currentRun(state);
     base.goNoGoDigest = state.goNoGo?.digest ?? null;
     base.runbookDigest = state.cutover?.runbookDigest ?? null;
     base.rollbackEvidenceDigest = state.rollback?.evidenceDigest ?? null;
   }
   if (gate === "cleanup") {
+    base.run = currentRun(state);
     base.cutoverEvidenceDigest = state.cutover?.evidenceDigest ?? null;
     base.observationEvidenceDigest = state.observation?.evidenceDigest ?? null;
     base.rollbackWindowSatisfiedAt = state.observation?.rollbackWindowSatisfiedAt ?? null;
@@ -383,12 +395,15 @@ function approvalFor(state, gate) {
 }
 
 async function currentBindingInputs(state, workspace) {
-  const repositoryFingerprint = await pathFingerprint(state.repository);
+  const repositoryFingerprint = await pathFingerprint(state.repository, workspace);
   let jobDigest = state.jobDigest;
   if (state.jobFile) {
     jobDigest = digest(await readFile(path.join(path.resolve(workspace), state.jobFile), "utf8"));
   }
-  return { repositoryFingerprint, jobDigest };
+  const pilotJobDigest = state.pilotJobDigest
+    ? digest(await readFile(path.join(path.resolve(workspace), "pilot-job.yaml"), "utf8"))
+    : null;
+  return { repositoryFingerprint, jobDigest, pilotJobDigest };
 }
 
 async function requireApproval(state, gate, workspace) {
@@ -417,7 +432,7 @@ async function copyReviewedJob(source, destination) {
   await rejectSymlink(sourcePath);
   const content = await readFile(sourcePath, "utf8");
   validateJobContent(content);
-  await copyFile(sourcePath, destination);
+  await atomicWrite(destination, content);
   await chmod(destination, 0o600).catch(() => {});
   return digest(content);
 }
@@ -434,6 +449,7 @@ function initialState({ migrationName, mode, sourceProfile, targetProfile, repos
     updatedAt: createdAt,
     jobFile: jobDigest ? "job.yaml" : null,
     jobDigest: jobDigest ?? null,
+    pilotJobDigest: null,
     profiles: { source: sourceProfile ?? null, target: targetProfile ?? null },
     repository: repository ? path.resolve(repository) : null,
     fingerprints: {
@@ -444,6 +460,9 @@ function initialState({ migrationName, mode, sourceProfile, targetProfile, repos
     },
     agefreighter: {
       jobId: null,
+      generation: 0,
+      usedJobIds: [],
+      completed: false,
       context: null,
       activeJobFile: jobDigest ? "job.yaml" : null,
       activeJobDigest: jobDigest ?? null,
@@ -501,6 +520,9 @@ export async function initializeMigration({
 }) {
   const root = path.resolve(requiredString(workspace, "workspace"));
   const migrationName = requiredString(name, "migration name");
+  if (repository && isWithin(root, path.resolve(repository))) {
+    throw new Error("The migration workspace must not equal or contain the application repository");
+  }
   if (!INTERACTION_MODES.has(mode)) {
     throw new Error(`Interaction mode must be one of: ${[...INTERACTION_MODES].join(", ")}`);
   }
@@ -523,7 +545,7 @@ export async function initializeMigration({
     repository: repository && requiredString(repository, "repository"),
     jobDigest,
   });
-  state.fingerprints.repository = await pathFingerprint(state.repository);
+  state.fingerprints.repository = await pathFingerprint(state.repository, root);
   await writeState(root, state);
   await atomicWrite(
     path.join(root, "target-diagnostics.sql"),
@@ -558,6 +580,38 @@ export async function initializeMigration({
   return state;
 }
 
+function currentRun(state) {
+  if (!state.agefreighter.jobId || !state.agefreighter.generation) {
+    throw new Error("A current migration run is required; start a new approved load");
+  }
+  return {
+    jobId: state.agefreighter.jobId,
+    generation: state.agefreighter.generation,
+    context: state.agefreighter.context,
+    jobDigest: state.agefreighter.activeJobDigest,
+  };
+}
+
+function isCurrentEvidence(state, evidence) {
+  return Boolean(evidence?.run) &&
+    JSON.stringify(evidence.run) === JSON.stringify(currentRun(state));
+}
+
+function resetRunEvidence(state) {
+  state.checks = {
+    "automated-core": { status: "not-run", evidence: null, owner: "runner" },
+    "workload-acceptance": { status: "not-run", evidence: null },
+    "production-hardening": { status: "not-run", evidence: null },
+  };
+  state.rollback = { evidence: null, evidenceDigest: null };
+  state.cutover = { runbookDigest: null, outcome: null, evidenceDigest: null, approvalId: null };
+  state.observation = { accepted: false, evidenceDigest: null, rollbackWindowSatisfiedAt: null };
+  state.goNoGo = { decision: null, digest: null };
+  for (const approval of state.approvals) {
+    if (["cutover", "cleanup"].includes(approval.gate)) approval.active = false;
+  }
+}
+
 export async function attachReviewedJob({ workspace, job }) {
   const state = await readState(workspace);
   if (state.agefreighter.jobId) throw new Error("Cannot replace the job after an AGEFreighter job has started");
@@ -573,15 +627,27 @@ export async function attachReviewedJob({ workspace, job }) {
   });
   state.readiness = { completed: false, outcome: "BLOCKED", evidenceDigest: null };
   state.pilot = { completed: false, accepted: false, evidenceDigest: null };
-  state.checks = {
-    "automated-core": { status: "not-run", evidence: null, owner: "runner" },
-    "workload-acceptance": { status: "not-run", evidence: null },
-    "production-hardening": { status: "not-run", evidence: null },
-  };
+  state.pilotJobDigest = null;
+  resetRunEvidence(state);
   state.phase = "initialized";
   state.blockers = [];
   state.nextAction = "Approve the bounded access scope, then run assess.";
   appendHistory(state, "job-attached", { jobDigest });
+  await writeState(workspace, state);
+  await renderDashboard(workspace, state);
+  return state;
+}
+
+export async function attachPilotJob({ workspace, job }) {
+  const state = await readState(workspace);
+  requireAttachedJob(state);
+  state.pilotJobDigest = await copyReviewedJob(job, path.join(path.resolve(workspace), "pilot-job.yaml"));
+  state.pilot = { completed: false, accepted: false, evidenceDigest: null };
+  for (const approval of state.approvals) {
+    if (["pilot-write", "production-write", "cutover", "cleanup"].includes(approval.gate)) approval.active = false;
+  }
+  resetRunEvidence(state);
+  appendHistory(state, "pilot-job-attached", { jobDigest: state.pilotJobDigest });
   await writeState(workspace, state);
   await renderDashboard(workspace, state);
   return state;
@@ -649,9 +715,15 @@ export async function recordApproval({
     throw new Error("approval expiry must be a future ISO timestamp");
   }
   assertSanitized({ reviewedScope, normalizedProposals }, "approval");
+  if (gate === "pilot-write" && !state.pilotJobDigest) {
+    throw new Error("Attach the actual pilot configuration with attach-pilot-job before approval");
+  }
   const current = await currentBindingInputs(state, workspace);
   if (state.jobDigest && current.jobDigest !== state.jobDigest) {
     throw new Error("The reviewed job changed; use attach-job before recording approval");
+  }
+  if (gate === "pilot-write" && current.pilotJobDigest !== state.pilotJobDigest) {
+    throw new Error("The reviewed pilot job changed; use attach-pilot-job before recording approval");
   }
   const binding = bindingFor(state, gate, normalizedProposals, current);
   const approval = {
@@ -738,7 +810,11 @@ function parseMachineOutcome(receipt, command, outputContent) {
     }
     return { classification: "failure", outcome: "unavailable", detail: "required machine-readable evidence was unavailable" };
   }
-  const raw = machine.outcome ?? machine.status ?? machine.result ?? machine.state;
+  if (typeof machine !== "object" || Array.isArray(machine)) {
+    return { classification: "failure", outcome: "invalid", detail: "machine-readable output must be an object" };
+  }
+  const name = command.args?.[0];
+  const raw = machine.outcome ?? machine.status ?? machine.Status;
   const outcome = String(raw ?? "").toLowerCase();
   const complete = machine.complete ?? machine.completed ?? !INCOMPLETE_OUTCOMES.has(outcome);
   if (machine.truncated || complete === false || INCOMPLETE_OUTCOMES.has(outcome)) {
@@ -747,10 +823,40 @@ function parseMachineOutcome(receipt, command, outputContent) {
   if (FAILURE_OUTCOMES.has(outcome) || machine.success === false || machine.passed === false) {
     return { classification: "failure", outcome: outcome || "failed", detail: "machine-readable evidence reported failure" };
   }
-  if (SUCCESS_OUTCOMES.has(outcome) || machine.success === true || machine.passed === true) {
-    return { classification: "pass", outcome: outcome || "passed", detail: null, machine };
+  if (command.contract === "review") {
+    return { classification: "review", outcome: "needs-review", detail: "command output requires review", machine };
   }
-  return { classification: "failure", outcome: outcome || "unknown", detail: "machine-readable outcome was unknown" };
+  if (name === "validate" && machine.schemaVersion === 1 && machine.valid === true) {
+    return { classification: "pass", outcome: "valid", detail: null, machine };
+  }
+  if (["load", "resume", "status", "cleanup"].includes(name)) {
+    const jobId = ["load", "resume"].includes(name) ? machine.jobId : machine.ID;
+    if (outcome === "committed" && jobId === command.jobId) {
+      return { classification: "pass", outcome, detail: null, machine };
+    }
+    return { classification: "failure", outcome: outcome || "unknown", detail: "job status or returned identity does not match the requested run" };
+  }
+  if (["doctor", "profile", "verify", "report"].includes(name)) {
+    if (![machine.checks, machine.sections, machine.errors, machine.incompleteChecks].every(Array.isArray) ||
+        machine.sections.some((section) => !Array.isArray(section?.fields))) {
+      return { classification: "failure", outcome: "invalid", detail: "report evidence has an invalid shape" };
+    }
+    const statuses = [
+      ...machine.checks.map((check) => check?.status),
+      ...machine.sections.flatMap((section) => section.fields.map((field) => field?.status)),
+    ];
+    const incomplete = statuses.some((status) => !["pass", "warning"].includes(status)) ||
+      machine.errors?.length || machine.incompleteChecks?.length;
+    if (
+      machine.schemaVersion === 1 && machine.command === name && outcome === "pass" &&
+      Array.isArray(machine.checks) && Array.isArray(machine.sections) &&
+      Array.isArray(machine.errors) && Array.isArray(machine.incompleteChecks) &&
+      !incomplete && (!command.jobId || machine.job?.id === command.jobId)
+    ) {
+      return { classification: "pass", outcome, detail: null, machine };
+    }
+  }
+  return { classification: "failure", outcome: outcome || "unknown", detail: "output does not satisfy the released command schema" };
 }
 
 async function runCommand(workspace, label, executable, args, runner, command = {}) {
@@ -778,6 +884,61 @@ async function runCommand(workspace, label, executable, args, runner, command = 
   return { ...receipt, evidence, logFile: relativeArtifact(workspace, logFile) };
 }
 
+export async function resolveExecutable(executable, cwd = process.cwd()) {
+  const extensions = process.platform === "win32" && !path.extname(executable)
+    ? ["", ...(process.env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD").split(";")]
+    : [""];
+  const directories = path.isAbsolute(executable) || /[/\\]/.test(executable)
+    ? [""]
+    : (process.env.PATH ?? "").split(path.delimiter);
+  for (const directory of directories) {
+    for (const extension of extensions) {
+      const candidate = path.resolve(cwd, directory.replace(/^"|"$/g, ""), `${executable}${extension}`);
+      try {
+        await access(candidate, constants.X_OK);
+        if ((await stat(candidate)).isFile()) return realpath(candidate);
+      } catch (error) {
+        if (!["ENOENT", "ENOTDIR", "EACCES"].includes(error.code)) throw error;
+      }
+    }
+  }
+  throw new Error(`Cannot resolve executable ${executable} from PATH`);
+}
+
+async function inspectBinary(workspace, runner, binaryPath = null) {
+  const executable = await resolveExecutable(binaryPath ?? "agefreighter", path.resolve(workspace));
+  const receipt = await runCommand(workspace, "version", executable, ["version"], runner, {
+    args: ["version"],
+    contract: "version",
+  });
+  const binary = receipt.status === 0 && receipt.evidence.classification === "pass"
+    ? { path: executable, version: receipt.evidence.machine.version, sha256: digest(await readFile(executable)) }
+    : null;
+  return { receipt, binary };
+}
+
+async function requireSameBinary(workspace, state, runner, binaryPath = null, binaryVersion = null) {
+  if (!state.agefreighter.binary?.sha256) {
+    throw new Error("AGEFreighter binary identity is missing; rerun assess before writes or resume");
+  }
+  const executable = await resolveExecutable(binaryPath ?? "agefreighter", path.resolve(workspace));
+  if (executable !== state.agefreighter.binary.path) {
+    throw new Error("AGEFreighter binary path changed; operation refused before execution");
+  }
+  if (digest(await readFile(executable)) !== state.agefreighter.binary.sha256) {
+    throw new Error("AGEFreighter binary content changed; operation refused before execution");
+  }
+  const { receipt, binary } = await inspectBinary(workspace, runner, executable);
+  if (!binary) throw new Error(`AGEFreighter binary inspection failed closed; review ${receipt.logFile}`);
+  if (binary.version !== state.agefreighter.binary.version || (binaryVersion && binary.version !== binaryVersion)) {
+    throw new Error("AGEFreighter binary version changed; operation refused");
+  }
+  if (binary.sha256 !== state.agefreighter.binary.sha256) {
+    throw new Error("AGEFreighter binary content changed during inspection; operation refused");
+  }
+  return binary;
+}
+
 async function runSequence(workspace, state, commands, runner) {
   const receipts = [];
   for (const command of commands) {
@@ -792,8 +953,6 @@ async function runSequence(workspace, state, commands, runner) {
       outcome: receipt.evidence.outcome,
       logFile: receipt.logFile,
     });
-    const parsedJobId = command.args[0] === "load" ? parseJobId([receipt]) : null;
-    if (parsedJobId) state.agefreighter.jobId = parsedJobId;
     await writeState(workspace, state);
     await renderDashboard(workspace, state);
     if (receipt.status !== 0 || receipt.evidence.classification === "failure") break;
@@ -809,16 +968,6 @@ function hasReview(receipts) {
   return receipts.some((receipt) => receipt.evidence.classification === "review");
 }
 
-function parseJobId(receipts) {
-  for (const receipt of [...receipts].reverse()) {
-    const machineJobId = receipt.evidence?.machine?.jobId ?? receipt.machineOutcome?.jobId;
-    if (machineJobId && JOB_ID_PATTERN.test(machineJobId)) return machineJobId;
-    const match = `${receipt.stdout}\n${receipt.stderr}`.match(JOB_ID_PATTERN);
-    if (match) return match[0];
-  }
-  return null;
-}
-
 function requireAttachedJob(state) {
   if (!state.jobFile || !state.jobDigest) {
     throw new Error("A reviewed job must be attached with attach-job before AGEFreighter assess or load");
@@ -828,8 +977,7 @@ function requireAttachedJob(state) {
 function commandsForAssessment(workspace, state, sampleSize, includeProfile) {
   const doctorOutput = uniqueOutput(workspace, "doctor");
   const commands = [
-    { label: "version", executable: "agefreighter", args: ["version"], contract: "version" },
-    { label: "validate", executable: "agefreighter", args: ["validate", state.jobFile], contract: "review" },
+    { label: "validate", executable: state.agefreighter.binary.path, args: ["validate", "--format", "json", state.jobFile], contract: "required" },
     { label: "plan", executable: "agefreighter", args: ["plan", state.jobFile], contract: "review" },
     { label: "inspect", executable: "agefreighter-tools", args: ["inspect", state.jobFile], contract: "review" },
     {
@@ -860,22 +1008,27 @@ export async function assessMigration(workspace, { sampleSize = 25000, includePr
   state.phase = "readiness-assessment";
   state.status = "on-track";
   await writeState(workspace, state);
-  const receipts = await runSequence(workspace, state, commandsForAssessment(workspace, state, sampleSize, includeProfile), runner);
-  const versionEvidence = receipts.find((receipt) => receipt.args[0] === "version")?.evidence?.machine;
-  if (versionEvidence?.version) {
-    state.agefreighter.binary = {
-      path: path.resolve(versionEvidence.path ?? "agefreighter"),
-      version: versionEvidence.version,
-    };
+  const inspection = await inspectBinary(workspace, runner);
+  const receipts = [inspection.receipt];
+  if (inspection.binary) {
+    state.agefreighter.binary = inspection.binary;
+    const commands = commandsForAssessment(workspace, state, sampleSize, includeProfile)
+      .map((command) => ({
+        ...command,
+        executable: command.executable === "agefreighter" ? inspection.binary.path : command.executable,
+      }));
+    receipts.push(...await runSequence(workspace, state, commands, runner));
   }
   const failure = firstFailure(receipts);
   const readiness = failure ? "BLOCKED" : hasReview(receipts) ? "READY WITH REMEDIATION" : "READY";
-  const evidenceDigest = digest(JSON.stringify(receipts.map((receipt) => ({
-    command: receipt.args[0],
-    exitCode: receipt.status,
-    classification: receipt.evidence.classification,
-    outcome: receipt.evidence.outcome,
-  }))));
+  const evidenceDigest = digest(JSON.stringify({
+    binary: inspection.binary,
+    receipts: receipts.map((receipt) => ({
+      command: receipt.args[0],
+      exitCode: receipt.status,
+      evidence: receipt.evidence,
+    })),
+  }));
   state.readiness = {
     completed: !failure,
     outcome: readiness,
@@ -907,17 +1060,44 @@ export async function assessMigration(workspace, { sampleSize = 25000, includePr
 }
 
 async function loadJob(workspace, state, { jobFile, context, runner, suppliedJobId = null }) {
-  state.agefreighter.context = context;
-  state.agefreighter.activeJobFile = jobFile;
-  state.agefreighter.activeJobDigest = digest(
-    await readFile(path.join(path.resolve(workspace), jobFile), "utf8"),
-  );
+  const jobId = suppliedJobId ?? randomUUID();
+  if (!JOB_ID_PATTERN.test(jobId)) throw new Error("AGEFreighter job ID must be a UUID");
+  if ([state.agefreighter.jobId, ...(state.agefreighter.usedJobIds ?? [])].includes(jobId)) {
+    throw new Error("A new load requires a fresh job ID; use resume for an existing run");
+  }
+  const binary = await requireSameBinary(workspace, state, runner);
+  const activeJobDigest = digest(await readFile(path.join(path.resolve(workspace), jobFile), "utf8"));
+  const approvedJobDigest = context === "pilot" ? state.pilotJobDigest : state.jobDigest;
+  if (activeJobDigest !== approvedJobDigest) throw new Error("The approved job fingerprint changed before load");
+  resetRunEvidence(state);
+  if (context === "pilot") {
+    state.pilot = { completed: false, accepted: false, evidenceDigest: null };
+    for (const approval of state.approvals) {
+      if (approval.gate === "production-write") approval.active = false;
+    }
+  }
   await writeState(workspace, state);
   const receipts = await runSequence(workspace, state, [
-    { label: `${context}-validate`, executable: "agefreighter", args: ["validate", jobFile], contract: "review" },
-    { label: `${context}-plan`, executable: "agefreighter", args: ["plan", jobFile], contract: "review" },
-    { label: `${context}-load`, executable: "agefreighter", args: ["load", jobFile], contract: "required" },
+    { label: `${context}-validate`, executable: binary.path, args: ["validate", "--format", "json", jobFile], contract: "required" },
+    { label: `${context}-plan`, executable: binary.path, args: ["plan", jobFile], contract: "review" },
   ], runner);
+  if (!firstFailure(receipts)) {
+    if (digest(await readFile(path.join(path.resolve(workspace), jobFile), "utf8")) !== approvedJobDigest) {
+      throw new Error("The approved job fingerprint changed before load");
+    }
+    state.agefreighter.jobId = jobId;
+    state.agefreighter.generation = (state.agefreighter.generation ?? 0) + 1;
+    state.agefreighter.usedJobIds = [...(state.agefreighter.usedJobIds ?? []), jobId];
+    state.agefreighter.completed = false;
+    state.agefreighter.context = context;
+    state.agefreighter.activeJobFile = jobFile;
+    state.agefreighter.activeJobDigest = activeJobDigest;
+    await writeState(workspace, state);
+    receipts.push(...await runSequence(workspace, state, [{
+      label: `${context}-load`, executable: binary.path,
+      args: ["load", "--job-id", jobId, jobFile], contract: "required", jobId,
+    }], runner));
+  }
   const failure = firstFailure(receipts);
   if (failure) {
     state.status = "blocked";
@@ -927,9 +1107,7 @@ async function loadJob(workspace, state, { jobFile, context, runner, suppliedJob
     await renderDashboard(workspace, state);
     throw new Error(`${context} load failed closed; review ${failure.logFile}`);
   }
-  const jobId = suppliedJobId ?? parseJobId(receipts);
-  if (!jobId) throw new Error(`${context} load did not return a machine-verifiable AGEFreighter job ID`);
-  state.agefreighter.jobId = jobId;
+  state.agefreighter.completed = true;
   state.status = "on-track";
   state.nextAction = "Run status and verification.";
   appendHistory(state, "load-started", { context, jobIdPresent: true });
@@ -944,9 +1122,11 @@ export async function runPilot(workspace, { pilotJob, runner, jobId = null } = {
   if (!state.readiness.completed || !["READY", "READY WITH REMEDIATION"].includes(state.readiness.outcome)) {
     throw new Error("Pilot requires completed, passing readiness evidence");
   }
+  if (!state.pilotJobDigest) throw new Error("Attach the actual pilot configuration with attach-pilot-job before approval");
+  if (pilotJob && digest(await readFile(path.resolve(pilotJob), "utf8")) !== state.pilotJobDigest) {
+    throw new Error("Pilot configuration differs from the attached, approved pilot job");
+  }
   await requireApproval(state, "pilot-write", workspace);
-  const pilotFile = path.join(path.resolve(workspace), "pilot-job.yaml");
-  await copyReviewedJob(requiredString(pilotJob, "pilot job"), pilotFile);
   state.phase = "thin-slice-pilot";
   state.rollbackState = "pilot graph must be retained or safely removable";
   await writeState(workspace, state);
@@ -956,14 +1136,15 @@ export async function runPilot(workspace, { pilotJob, runner, jobId = null } = {
 export async function recordPilotEvidence({ workspace, outcome, evidence }) {
   if (!["accepted", "rejected"].includes(outcome)) throw new Error("pilot outcome must be accepted or rejected");
   const state = await readState(workspace);
-  if (state.agefreighter.context !== "pilot" || !state.agefreighter.jobId) throw new Error("Pilot evidence requires a completed pilot load");
+  if (state.agefreighter.context !== "pilot" || !state.agefreighter.completed) throw new Error("Pilot evidence requires a completed pilot load");
   const reviewedEvidence = requiredString(evidence, "pilot evidence");
   assertSanitized(reviewedEvidence, "pilot evidence");
   state.pilot = {
     completed: true,
     accepted: outcome === "accepted",
     evidence: reviewedEvidence,
-    evidenceDigest: digest(reviewedEvidence),
+    evidenceDigest: digest(JSON.stringify({ evidence: reviewedEvidence, run: currentRun(state) })),
+    run: currentRun(state),
     recordedAt: now(),
   };
   appendHistory(state, "pilot-evidence-recorded", { outcome });
@@ -990,6 +1171,10 @@ export async function runProductionLoad(workspace, { runner, jobId = null } = {}
 function requireJobId(state, suppliedJobId) {
   const jobId = suppliedJobId ?? state.agefreighter.jobId;
   if (!jobId) throw new Error("AGEFreighter job ID is required");
+  if (!JOB_ID_PATTERN.test(jobId) || jobId !== state.agefreighter.jobId) {
+    throw new Error("AGEFreighter job ID must match the active migration run");
+  }
+  currentRun(state);
   return jobId;
 }
 
@@ -998,9 +1183,10 @@ export async function inspectStatus(workspace, { runner, jobId = null } = {}) {
   const resolvedJobId = requireJobId(state, jobId);
   const receipts = await runSequence(workspace, state, [{
     label: "status",
-    executable: "agefreighter",
+    executable: state.agefreighter.binary.path,
     args: ["status", "--target", state.agefreighter.activeJobFile, resolvedJobId],
     contract: "required",
+    jobId: resolvedJobId,
   }], runner);
   const failure = firstFailure(receipts);
   state.agefreighter.jobId = resolvedJobId;
@@ -1019,22 +1205,29 @@ export async function resumeMigration(workspace, { runner, jobId = null, binaryP
   const currentJobDigest = digest(await readFile(path.join(path.resolve(workspace), state.agefreighter.activeJobFile), "utf8"));
   const expectedDigest = state.agefreighter.activeJobDigest;
   if (currentJobDigest !== expectedDigest) throw new Error("Resume refused because the stored job fingerprint changed");
-  const currentRepository = await pathFingerprint(state.repository);
+  const currentRepository = await pathFingerprint(state.repository, workspace);
   if (currentRepository !== state.fingerprints.repository) throw new Error("Resume refused because the repository fingerprint changed");
-  if (state.agefreighter.binary?.path && binaryPath && path.resolve(binaryPath) !== state.agefreighter.binary.path) {
-    throw new Error("Resume refused because the AGEFreighter binary path changed");
-  }
-  if (state.agefreighter.binary?.version && binaryVersion && binaryVersion !== state.agefreighter.binary.version) {
-    throw new Error("Resume refused because the AGEFreighter binary version changed");
-  }
   const resolvedJobId = requireJobId(state, jobId);
+  const binary = await requireSameBinary(workspace, state, runner, binaryPath, binaryVersion);
+  resetRunEvidence(state);
+  state.agefreighter.generation += 1;
+  state.agefreighter.completed = false;
+  if (state.agefreighter.context === "pilot") {
+    state.pilot = { completed: false, accepted: false, evidenceDigest: null };
+    for (const approval of state.approvals) {
+      if (approval.gate === "production-write") approval.active = false;
+    }
+  }
+  await writeState(workspace, state);
   const receipts = await runSequence(workspace, state, [{
     label: "resume",
-    executable: binaryPath ?? "agefreighter",
+    executable: binary.path,
     args: ["resume", "--job", state.agefreighter.activeJobFile, resolvedJobId],
     contract: "required",
+    jobId: resolvedJobId,
   }], runner);
   const failure = firstFailure(receipts);
+  state.agefreighter.completed = !failure;
   state.status = failure ? "blocked" : "on-track";
   state.nextAction = failure ? "Recheck fingerprints before another resume attempt." : "Monitor status and verify the resumed job.";
   await writeState(workspace, state);
@@ -1046,22 +1239,25 @@ export async function resumeMigration(workspace, { runner, jobId = null, binaryP
 export async function verifyMigration(workspace, { runner, jobId = null } = {}) {
   const state = await readState(workspace);
   if (state.agefreighter.context !== "production") throw new Error("Automated core verification requires a production load");
+  if (!state.agefreighter.completed) throw new Error("Automated core verification requires a committed production load");
   const resolvedJobId = requireJobId(state, jobId);
   state.phase = "verification";
   const reportOutput = uniqueOutput(workspace, "report", "json");
   const receipts = await runSequence(workspace, state, [
     {
       label: "verify",
-      executable: "agefreighter",
-      args: ["verify", "--target", state.agefreighter.activeJobFile, "--counts", "--integrity", "--limit", "100", resolvedJobId],
+      executable: state.agefreighter.binary.path,
+      args: ["verify", "--target", state.agefreighter.activeJobFile, "--counts", "--integrity", "--require-complete", "--limit", "100", resolvedJobId],
       contract: "required",
+      jobId: resolvedJobId,
     },
     {
       label: "report",
-      executable: "agefreighter",
+      executable: state.agefreighter.binary.path,
       args: ["report", "--target", state.agefreighter.activeJobFile, "--format", "json", "--output", relativeArtifact(workspace, reportOutput), resolvedJobId],
       contract: "required",
       outputFile: reportOutput,
+      jobId: resolvedJobId,
     },
   ], runner);
   const failure = firstFailure(receipts);
@@ -1070,6 +1266,7 @@ export async function verifyMigration(workspace, { runner, jobId = null } = {}) 
     evidence: failure ? failure.logFile : relativeArtifact(workspace, reportOutput),
     evidenceDigest: digest(JSON.stringify(receipts.map((receipt) => receipt.evidence))),
     owner: "runner",
+    run: currentRun(state),
     recordedAt: now(),
   };
   state.goNoGo = { decision: null, digest: null };
@@ -1102,6 +1299,7 @@ export async function recordCheck({ workspace, layer, status, evidence }) {
     status,
     evidence: reviewedEvidence,
     evidenceDigest: digest(reviewedEvidence),
+    run: currentRun(state),
     recordedAt: now(),
   };
   state.goNoGo = { decision: null, digest: null };
@@ -1118,6 +1316,7 @@ export async function recordRollbackEvidence({ workspace, evidence }) {
   state.rollback = {
     evidence: reviewedEvidence,
     evidenceDigest: digest(reviewedEvidence),
+    run: currentRun(state),
     recordedAt: now(),
   };
   state.rollbackState = "evidence recorded and available for cutover review";
@@ -1134,7 +1333,11 @@ export function determineGoNoGo(checks) {
 
 export async function generateGoNoGo(workspace) {
   const state = await readState(workspace);
-  const decision = determineGoNoGo(state.checks);
+  const checks = Object.fromEntries([...CHECK_LAYERS].map((layer) => [
+    layer,
+    isCurrentEvidence(state, state.checks[layer]) ? state.checks[layer] : { status: "not-run" },
+  ]));
+  const decision = determineGoNoGo(checks);
   state.phase = "go-no-go";
   state.status = decision === "NO-GO" ? "blocked" : "needs-attention";
   state.nextAction = decision === "GO"
@@ -1150,7 +1353,12 @@ export async function generateGoNoGo(workspace) {
     "",
   ].join("\n");
   await atomicWrite(path.join(path.resolve(workspace), "go-no-go.md"), report);
-  state.goNoGo = { decision, digest: digest(report), generatedAt: now() };
+  state.goNoGo = {
+    decision,
+    digest: digest(JSON.stringify({ run: currentRun(state), checks, report })),
+    run: currentRun(state),
+    generatedAt: now(),
+  };
   appendHistory(state, "go-no-go-generated", { decision });
   await writeState(workspace, state);
   await renderDashboard(workspace, state);
@@ -1194,6 +1402,7 @@ export async function generateCutoverRunbook({ workspace, rpo, rto, downtime, st
   ].join("\n");
   await atomicWrite(path.join(path.resolve(workspace), state.artifacts.cutover), runbook);
   state.cutover.runbookDigest = digest(runbook);
+  state.cutover.run = currentRun(state);
   state.cutover.rollbackWindow = inputs.rollbackWindow;
   state.phase = "cutover-planning";
   appendHistory(state, "cutover-runbook-generated", { inputDigest: digest(JSON.stringify(inputs)) });
@@ -1207,9 +1416,12 @@ export async function recordCutover({ workspace, outcome, evidence }) {
     throw new Error("Cutover outcome must be completed, rolled-back, or failed");
   }
   const state = await readState(workspace);
-  if (state.goNoGo.decision !== "GO" || !state.goNoGo.digest) throw new Error("Cutover completion requires a current GO decision");
-  if (!state.cutover.runbookDigest) throw new Error("Cutover completion requires a generated runbook");
-  if (!state.rollback.evidenceDigest) throw new Error("Cutover completion requires rollback evidence");
+  if (state.goNoGo.decision !== "GO" || !state.goNoGo.digest || !isCurrentEvidence(state, state.goNoGo) ||
+      [...CHECK_LAYERS].some((layer) => !isCurrentEvidence(state, state.checks[layer]))) {
+    throw new Error("Cutover completion requires a current GO decision");
+  }
+  if (!state.cutover.runbookDigest || !isCurrentEvidence(state, state.cutover)) throw new Error("Cutover completion requires a generated runbook");
+  if (!state.rollback.evidenceDigest || !isCurrentEvidence(state, state.rollback)) throw new Error("Cutover completion requires rollback evidence");
   const approval = await requireApproval(state, "cutover", workspace);
   const reviewedEvidence = requiredString(evidence, "cutover evidence");
   assertSanitized(reviewedEvidence, "cutover evidence");
@@ -1227,7 +1439,7 @@ export async function recordCutover({ workspace, outcome, evidence }) {
 
 export async function recordObservation({ workspace, evidence, rollbackWindowSatisfied }) {
   const state = await readState(workspace);
-  if (state.cutover.outcome !== "completed") throw new Error("Observation evidence requires completed cutover");
+  if (state.cutover.outcome !== "completed" || !isCurrentEvidence(state, state.cutover)) throw new Error("Observation evidence requires completed cutover");
   if (rollbackWindowSatisfied !== true) throw new Error("Cleanup requires explicit rollback-window satisfaction");
   const reviewedEvidence = requiredString(evidence, "observation evidence");
   assertSanitized(reviewedEvidence, "observation evidence");
@@ -1235,6 +1447,7 @@ export async function recordObservation({ workspace, evidence, rollbackWindowSat
     accepted: true,
     evidence: reviewedEvidence,
     evidenceDigest: digest(reviewedEvidence),
+    run: currentRun(state),
     rollbackWindowSatisfiedAt: now(),
   };
   await writeState(workspace, state);
@@ -1243,16 +1456,18 @@ export async function recordObservation({ workspace, evidence, rollbackWindowSat
 
 export async function cleanupMigration(workspace, { runner, jobId = null } = {}) {
   const state = await readState(workspace);
-  if (state.cutover.outcome !== "completed") throw new Error("Cleanup requires completed cutover");
-  if (!state.observation.accepted || !state.observation.evidenceDigest) throw new Error("Cleanup requires observation and acceptance evidence");
+  if (state.cutover.outcome !== "completed" || !isCurrentEvidence(state, state.cutover)) throw new Error("Cleanup requires completed cutover");
+  if (!state.observation.accepted || !state.observation.evidenceDigest || !isCurrentEvidence(state, state.observation)) throw new Error("Cleanup requires observation and acceptance evidence");
   if (!state.observation.rollbackWindowSatisfiedAt) throw new Error("Cleanup requires rollback-window satisfaction");
   await requireApproval(state, "cleanup", workspace);
   const resolvedJobId = requireJobId(state, jobId);
+  const binary = await requireSameBinary(workspace, state, runner);
   const receipts = await runSequence(workspace, state, [{
     label: "cleanup",
-    executable: "agefreighter",
+    executable: binary.path,
     args: ["cleanup", "--target", state.agefreighter.activeJobFile, resolvedJobId],
     contract: "required",
+    jobId: resolvedJobId,
   }], runner);
   const failure = firstFailure(receipts);
   state.status = failure ? "blocked" : "on-track";
@@ -1329,10 +1544,11 @@ function usage() {
   return `Usage:
   neo4j-migration-runner init --workspace PATH --name NAME [--job JOB | --source-profile REF --target-profile REF --repository PATH]
   neo4j-migration-runner attach-job --workspace PATH --job JOB
+  neo4j-migration-runner attach-pilot-job --workspace PATH --job JOB
   neo4j-migration-runner register-proposal --workspace PATH --id ID --version N --file FILE --location SCOPE
   neo4j-migration-runner approve --workspace PATH --gate GATE --scope TEXT [--proposals ID@VERSION,...] [--expires-at ISO]
   neo4j-migration-runner assess --workspace PATH [--sample-size N] [--no-profile]
-  neo4j-migration-runner pilot --workspace PATH --pilot-job JOB [--job-id ID]
+  neo4j-migration-runner pilot --workspace PATH [--pilot-job JOB] [--job-id ID]
   neo4j-migration-runner record-pilot --workspace PATH --outcome accepted|rejected --evidence TEXT
   neo4j-migration-runner load --workspace PATH [--job-id ID]
   neo4j-migration-runner status|resume|verify --workspace PATH [--job-id ID]
@@ -1361,6 +1577,8 @@ export async function main(argv = process.argv.slice(2)) {
       });
     case "attach-job":
       return attachReviewedJob({ workspace, job: options.job });
+    case "attach-pilot-job":
+      return attachPilotJob({ workspace, job: options.job });
     case "register-proposal":
       return registerProposal({
         workspace,

@@ -133,7 +133,9 @@ Resolve `<skill-directory>` as the directory containing the root `pg-graph`
   `migration-state.yaml`.
 - Binds versioned, expiring approvals to the current source, target, job,
   mapping, repository, proposal, go/no-go, runbook, and evidence fingerprints
-  relevant to each operation.
+  relevant to each operation. Pilot approval includes the separately attached
+  pilot configuration; cutover and cleanup approvals include the active job
+  UUID and runner generation.
 - Enforces readiness, accepted pilot, production verification, GO, rollback,
   observation-window, and cleanup sequencing. Approval never substitutes for
   a missing phase.
@@ -142,12 +144,27 @@ Resolve `<skill-directory>` as the directory containing the root `pg-graph`
   supports it. Exit code zero is not passing evidence: failed, incomplete,
   unknown, unavailable, or truncated required outcomes fail closed. Commands
   without a reliable machine contract remain `needs review`.
+- Uses AGEFreighter 2.4.2 command-specific adapters: JSON `validate` requires
+  `valid: true`; static `plan` JSON has no outcome and remains review-only;
+  load/resume require `status: "committed"` and the intended `jobId`;
+  status/cleanup use the released `ID`/`Status` fields. Versioned
+  doctor/profile/verify/report documents require a complete passing outcome,
+  and job reports must identify the active UUID.
 - Runs the runner-owned portions of readiness checks, pilots, production
   loads, status, resume, verification, reports, and cleanup.
 - Generates the dashboard, readiness card, verification summary, go/no-go
   decision, and cutover runbook.
 - Uses uniquely named immutable command outputs so repeated assessment and
   verification runs do not overwrite earlier evidence.
+- Excludes exactly the migration workspace subtree (and `.git`) from the
+  application repository fingerprint. A workspace inside the application
+  repository is supported; a workspace equal to or containing that repository
+  is rejected.
+- Resolves the actual AGEFreighter executable from `PATH` during assessment
+  and records its canonical path, reported version, and content hash. Before
+  load, ordinary resume, and cleanup, it automatically rechecks that identity
+  and executes the verified absolute path. Optional resume binary arguments
+  do not bypass inspection.
 
 The runner does not call PostgreSQL MCP, inspect or patch an application
 repository, resolve saved-profile secrets, choose semantic mappings, or switch
@@ -299,13 +316,32 @@ node <runner> approve \
   --scope "Bounded Neo4j profile, target diagnostics, and application inventory"
 
 node <runner> assess --workspace .agefreighter-migration/app
+node <runner> attach-pilot-job --workspace .agefreighter-migration/app \
+  --job reviewed-pilot-job.yaml
 node <runner> approve --workspace .agefreighter-migration/app \
   --gate pilot-write --scope "Isolated pilot graph and approved source subset"
-node <runner> pilot --workspace .agefreighter-migration/app \
-  --pilot-job reviewed-pilot-job.yaml
+node <runner> pilot --workspace .agefreighter-migration/app
 node <runner> record-pilot --workspace .agefreighter-migration/app \
   --outcome accepted --evidence "Reviewed pilot evidence location"
 ```
+
+  Attach and review the actual pilot job before approving writes. A later
+  `--pilot-job` argument can only confirm identical content; it cannot replace
+  the approved copy. Changing the attached pilot requires reattachment and
+  fresh approval.
+
+  Each new load generates a UUID (or accepts a fresh `--job-id` UUID), persists
+  it before invoking AGEFreighter, passes it through `load --job-id`, and rejects
+  a different returned identity. Status, verification, resume, and cleanup
+  cannot silently target another job. Use `resume` rather than a new load for an
+  existing UUID.
+
+  Every load or resume starts a new runner generation and clears verification,
+  GO, rollback, runbook, cutover, and observation evidence, plus cutover/cleanup
+  approvals. Resume retains the job UUID; a new load uses a fresh UUID. Evidence
+  is bound to the active UUID, generation, context, and configuration digest,
+  so a prior run cannot authorize the next cutover. Renew approvals created
+  with an older binding version; legacy binary identities require reassessment.
 
 Register each deterministic translation proposal before approval:
 
