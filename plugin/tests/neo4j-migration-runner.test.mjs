@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import {
   mkdir,
   mkdtemp,
@@ -22,6 +22,7 @@ import {
   generateGoNoGo,
   initializeMigration,
   inspectStatus,
+  main,
   recordApproval,
   recordCheck,
   recordCutover,
@@ -29,6 +30,7 @@ import {
   recordPilotEvidence,
   recordRollbackEvidence,
   registerProposal,
+  renderDiagnostics,
   resumeMigration,
   resolveExecutable,
   runPilot,
@@ -107,6 +109,14 @@ target:
 
 async function state(workspace) {
   return JSON.parse(await readFile(path.join(workspace, "migration-state.yaml"), "utf8"));
+}
+
+async function commandReceipt(workspace, label) {
+  const directory = path.join(workspace, "command-output");
+  const files = (await readdir(directory)).filter((file) => file.endsWith(".receipt.json"));
+  const receipts = await Promise.all(files.map(async (file) =>
+    JSON.parse(await readFile(path.join(directory, file), "utf8"))));
+  return receipts.find((receipt) => receipt.label === label);
 }
 
 function successRunner(executable, args, { cwd } = {}) {
@@ -800,6 +810,139 @@ test("ordinary resume automatically rejects PATH, version, and same-path binary 
   } finally {
     process.env.PATH = originalPath;
     await writeFile(binaryFile, originalContent);
+    await removeTestPath(root);
+  }
+});
+
+test("failed commands preserve diagnostic receipts, stdout/stderr, and output paths without retrying", async () => {
+  const { root, workspace } = await fixture();
+  const calls = [];
+  try {
+    await recordApproval({ workspace, gate: "access-scope", scope: "Bounded assessment" });
+    await assert.rejects(assessMigration(workspace, {
+      runner: (executable, args, options) => {
+        calls.push(args[0]);
+        const receipt = successRunner(executable, args, options);
+        return args[0] === "doctor" ? {
+          ...receipt, status: 23, stdout: "target readiness probe",
+          stderr: "permission denied for schema ag_catalog\npassword=not-for-support",
+        } : receipt;
+      },
+    }), /failed closed/);
+    assert.equal(calls.at(-1), "doctor");
+    const receipt = await commandReceipt(workspace, "doctor");
+    assert.equal(receipt.exitCode, 23);
+    assert.deepEqual(receipt.args.slice(0, 3), ["doctor", "--target", "job.yaml"]);
+    assert.ok(Date.parse(receipt.startedAt) <= Date.parse(receipt.completedAt));
+    assert.ok(Number.isInteger(receipt.durationMs) && receipt.durationMs >= 0);
+    assert.equal(receipt.outputAvailable, true);
+    assert.ok(JSON.parse(await readFile(path.join(workspace, receipt.outputFile), "utf8")));
+    const log = await readFile(path.join(workspace, receipt.logFile), "utf8");
+    assert.match(log, /\[stdout\]\ntarget readiness probe/);
+    assert.match(log, /\[stderr\]\npermission denied for schema ag_catalog/);
+    assert.doesNotMatch(log, /not-for-support/);
+    assert.match(await readFile(path.join(workspace, "migration-status.md"), "utf8"), /diagnostics\.md/);
+    const before = await readFile(path.join(workspace, "migration-state.yaml"), "utf8");
+    const originalPath = process.env.PATH;
+    let report;
+    try {
+      process.env.PATH = "";
+      report = await main(["diagnostics", "--workspace", workspace]);
+    } finally {
+      process.env.PATH = originalPath;
+    }
+    assert.match(report, /doctor/);
+    assert.match(report, /\| 23 \/ none \|/);
+    assert.ok(report.includes(receipt.outputFile));
+    assert.ok(report.includes(receipt.logFile));
+    assert.doesNotMatch(report, /not-for-support|target readiness probe/);
+    assert.match(report, /does not contact a database/);
+    assert.match(report, /does not prove Cypher, APOC/);
+    assert.equal(await readFile(path.join(workspace, "migration-state.yaml"), "utf8"), before);
+    assert.equal(calls.at(-1), "doctor");
+  } finally {
+    await removeTestPath(root);
+  }
+});
+
+test("executor exceptions retain partial output and process errors before failing closed", async () => {
+  const { root, workspace } = await fixture();
+  try {
+    await recordApproval({ workspace, gate: "access-scope", scope: "Bounded assessment" });
+    await assert.rejects(assessMigration(workspace, {
+      runner: () => {
+        const error = new Error("executable failed password=exception-secret");
+        error.code = "EIO";
+        error.stdout = "partial output";
+        error.stderr = "process could not start";
+        throw error;
+      },
+    }), /failed closed/);
+    const receipt = await commandReceipt(workspace, "version");
+    assert.equal(receipt.exitCode, 1);
+    assert.equal(receipt.errorCode, "EIO");
+    const log = await readFile(path.join(workspace, receipt.logFile), "utf8");
+    assert.match(log, /partial output/);
+    assert.match(log, /process could not start/);
+    assert.match(log, /executable failed/);
+    assert.doesNotMatch(log, /exception-secret/);
+    assert.match(await readFile(path.join(workspace, "diagnostics.md"), "utf8"), /EIO/);
+    assert.equal((await state(workspace)).status, "blocked");
+  } finally {
+    await removeTestPath(root);
+  }
+});
+
+test("diagnostics distinguish malformed, missing, and truncated machine evidence from success", async () => {
+  for (const outcome of ["invalid", "unavailable", "truncated"]) {
+    const { root, workspace } = await fixture();
+    try {
+      await recordApproval({ workspace, gate: "access-scope", scope: "Bounded assessment" });
+      await assert.rejects(assessMigration(workspace, {
+        runner: (executable, args, options) => {
+          const receipt = successRunner(executable, args, options);
+          if (args[0] === "doctor") {
+            const output = path.resolve(options.cwd, args[args.indexOf("--output") + 1]);
+            if (outcome === "invalid") writeFileSync(output, "{invalid JSON");
+            else if (outcome === "unavailable") unlinkSync(output);
+            else receipt.truncated = true;
+          }
+          return receipt;
+        },
+      }), /failed closed/);
+      const receipt = await commandReceipt(workspace, "doctor");
+      assert.equal(receipt.exitCode, 0);
+      assert.equal(receipt.evidence.classification, "failure");
+      assert.equal(receipt.evidence.outcome, outcome);
+      assert.equal(receipt.outputAvailable, outcome !== "unavailable");
+      assert.equal(receipt.truncated, outcome === "truncated");
+      const report = await readFile(path.join(workspace, "diagnostics.md"), "utf8");
+      assert.ok(report.includes(`failure: ${outcome}`));
+      if (outcome === "unavailable") assert.match(report, /not produced/);
+    } finally {
+      await removeTestPath(root);
+    }
+  }
+});
+
+test("local diagnostics index legacy logs without embedding them or changing migration state", async () => {
+  const { root, workspace } = await fixture();
+  try {
+    const legacy = await state(workspace);
+    delete legacy.artifacts.diagnostics;
+    await writeFile(path.join(workspace, "migration-state.yaml"), JSON.stringify(legacy));
+    await writeFile(path.join(workspace, "command-output", "older.log"), "private customer payload");
+    const before = await readFile(path.join(workspace, "migration-state.yaml"), "utf8");
+    const report = await renderDiagnostics(workspace);
+    assert.match(report, /No structured receipts/);
+    assert.match(report, /command-output\/older\.log/);
+    assert.doesNotMatch(report, /private customer payload/);
+    await writeFile(path.join(workspace, "command-output", "broken.receipt.json"), "{invalid JSON");
+    const incomplete = await renderDiagnostics(workspace);
+    assert.match(incomplete, /unreadable or unsupported receipt; do not infer success/);
+    assert.match(incomplete, /command-output\/older\.log/);
+    assert.equal(await readFile(path.join(workspace, "migration-state.yaml"), "utf8"), before);
+  } finally {
     await removeTestPath(root);
   }
 });

@@ -27,6 +27,11 @@ For Neo4j migration, use
 AGEFreighter as the graph-data adapter, PostgreSQL MCP as the target adapter,
 and repository tools for approved application changes. Do not simulate durable
 state in prose when the runner is available.
+Explain AGEFreighter and the native bulk-load alternative before installation.
+Keep graph-data conversion separate from application/query migration, expose
+the reviewed mappings and captured output, and use the local `diagnostics`
+command when troubleshooting. See
+[migration transparency and troubleshooting](references/neo4j-migration-troubleshooting.md).
 
 Before creating an extension, graph, label, vertex, edge, index, or embedding, or
 before modifying or deleting graph data, show the target and expected impact and
