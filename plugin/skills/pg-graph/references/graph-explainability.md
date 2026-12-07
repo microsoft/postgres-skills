@@ -29,6 +29,11 @@ Carry provenance as properties on the vertex and edge, not in a side channel. At
 | `ontology_version` | Version of the finalized ontology used |
 | `extracted_at` | Timestamp of the load |
 
+Here `doc_id` means the stable original document ID, not `ai.chunk_step()`'s
+batch-local identifier. Preserve source revision and chunk/span lineage.
+For graph pipelines, explicitly map provenance into AGE or assertion nodes;
+fragment metadata alone is not graph provenance.
+
 Write them during MERGE (see `extract-to-graph`):
 
 ```sql no-execute
@@ -141,4 +146,4 @@ Explainable construction starts at the ontology. Keep labels and edge types huma
 - Do NOT invent provenance. If a fact has no recorded source, say so rather than fabricating a `source_id`.
 - Do NOT claim a confidence the data does not support. Path confidence is bounded by the weakest edge on the path.
 - Do NOT hide the generated Cypher behind a natural language answer. Surface it so the user can audit.
-- Do NOT rely on unreleased `ai.*` primitives for explainability. Provenance properties, AGE traversal, and the reasoning trace table are all available today.
+- Do NOT assume the HorizonDB graph sink invents provenance or confidence. Map evidence explicitly; use assertion/occurrence nodes or a source-linked ledger when edge upserts would collapse independent evidence. See [horizondb-graph-pipelines](horizondb-graph-pipelines.md).

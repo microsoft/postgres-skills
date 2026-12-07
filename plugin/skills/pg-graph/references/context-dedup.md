@@ -10,7 +10,7 @@ tags: [apache-age, deduplication, entity-resolution, knowledge-graph, pgvector, 
 
 Use when the same real world entity appears under many surface names and name matching alone is unsafe. "AKS", "Azure Kubernetes Service", and "the k8s cluster" are the same thing; "Mercury" the planet and "Mercury" the element are not. Correct resolution needs context, not just the string. This reference goes deeper than the dedup step in `extract-to-graph`.
 
-Everything here uses capabilities available today: SQL, pgvector, `ag_catalog.cypher()`, and either the agent's own judgment or `azure_ai.generate()` on Azure. No unreleased `ai.*` primitives.
+Use SQL, pgvector, `ag_catalog.cypher()`, and either the agent's judgment or a version-appropriate generation function (`ai.generate()` on HorizonDB `azure_ai` 2.5.6+; verify legacy `azure_ai.generate()` elsewhere). HorizonDB's supported `ai.deduplicate()` graph-pipeline builder only normalizes case and surrounding whitespace in a top-level text column; it does not replace the semantic resolution described here. Resolve aliases before the [graph sink](horizondb-graph-pipelines.md).
 
 ## Learn the jargon and taxonomy first
 
@@ -38,7 +38,7 @@ FROM (
 
 3. **Embedding plus neighborhood clusters.** Within a type, cluster names by name plus context embedding and require a shared graph neighborhood before proposing aliases. This catches informal jargon like "the k8s cluster" that has no definition pattern.
 
-4. **Adjudicate and scope.** The agent or `azure_ai.generate()` confirms each candidate group is truly synonymous and picks the canonical, usually the most formal or most frequent form. Scope the decision to the type and neighborhood so "prod" or "Mercury" never merge globally.
+4. **Adjudicate and scope.** The agent or configured generation function confirms each candidate group is truly synonymous and picks the canonical, usually the most formal or most frequent form. Scope the decision to the type and neighborhood so "prod" or "Mercury" never merge globally.
 
 Persist learned jargon so it compounds across runs and humans can correct it:
 
@@ -115,7 +115,7 @@ JOIN LATERAL (
 
 ## Adjudication
 
-For each candidate pair or small cluster, present the model with the entity type, the top neighboring relationships for each side, and a short source snippet per alias, then ask: same entity or not, the canonical name, and a confidence. Batch these to control cost. The agent can adjudicate directly, or on Azure `azure_ai.generate()` can run the same prompt at scale.
+For each candidate pair or small cluster, present the model with the entity type, the top neighboring relationships for each side, and a short source snippet per alias, then ask: same entity or not, the canonical name, and a confidence. Batch these to control cost. The agent can adjudicate directly, or the configured generation function can run the same prompt at scale after approval for data transmission and cost.
 
 Resolve clusters transitively with union find so that if A matches B and B matches C, all three collapse to one canonical, but only when each link clears the confidence threshold. Do not chain weak links into a giant blob.
 
@@ -142,7 +142,7 @@ Rules:
 
 ## Apply at load time
 
-At MERGE time, resolve each extracted name through the canonical map, then MERGE on the canonical key so aliases converge on one vertex.
+Before loading, resolve each extracted name through the canonical map. Feed canonical scalar keys to the HorizonDB graph sink, or MERGE on those keys in the portable path, so aliases converge on one vertex.
 
 ```sql no-execute
 SELECT *
@@ -171,6 +171,6 @@ $$) AS (s agtype);
 
 - Do NOT merge entities across different node labels.
 - Do NOT merge on name similarity alone. Require type plus at least one context signal.
-- Do NOT use unreleased `ai.*` primitives. Use SQL, pgvector, and agent or `azure_ai` adjudication.
+- Do NOT describe `ai.deduplicate()` as semantic entity resolution, assume nested-JSON normalization, or assume HorizonDB APIs exist on other services.
 - Do NOT let an automated decision override an explicit human correction.
 - Do NOT rely on a hardcoded acronym or synonym dictionary. Learn the jargon from the corpus, confirm it, and scope each term to a type.

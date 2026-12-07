@@ -10,6 +10,11 @@ tags: [apache-age, opencypher, cypher, examples, postgresql]
 
 Use as a concrete reference when you want a full sequence from empty graph to answered question. Each example is grounded in the wrapping and safety rules from the other references in this skill.
 
+For construction on a supported HorizonDB target, prefer the
+[AI Pipeline pilot](horizondb-graph-pipelines.md#controlled-structuredjson-pilot).
+The manual examples below remain the portable AGE path and query reference,
+not the default HorizonDB construction workflow.
+
 ## Example 1: Build a small support knowledge graph
 
 Set up the session and graph.

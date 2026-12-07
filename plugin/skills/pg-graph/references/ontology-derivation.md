@@ -1,6 +1,6 @@
 ---
 title: "Ontology Derivation with a Human Feedback Loop"
-description: "Point the agent at structured or unstructured data, propose a graph ontology using tools available today, and iterate with the user before finalizing. No unreleased pipeline primitives required."
+description: "Derive and review an ontology before HorizonDB AI Pipeline registration or portable AGE loading."
 tags: [apache-age, ontology, knowledge-graph, azure-ai, postgresql]
 ---
 
@@ -10,12 +10,12 @@ tags: [apache-age, ontology, knowledge-graph, azure-ai, postgresql]
 
 Use when the user points at their data and wants a graph but has not defined an ontology yet. The goal is a proposed ontology (node labels, edge types, properties) derived from their data, refined through a review loop, and finalized only after the user approves. Once finalized, hand off to `extract-to-graph`.
 
-This skill uses only capabilities available today. It does NOT depend on unreleased `ai.*` pipeline primitives.
+On HorizonDB, hand the approved contract to [horizondb-graph-pipelines](horizondb-graph-pipelines.md). `ai.create_graph()` registers an ontology; it does not discover one.
 
 ## Two execution modes
 
 1. **Agent driven (default, any PostgreSQL with AGE).** The agent samples the data through the MCP query tools, reasons over it, and proposes the ontology itself. This is the LLM doing the analysis, so no in-database AI function is required. It works on self hosted, RDS, Cloud SQL, or Azure.
-2. **In-database at scale (managed Azure Database for PostgreSQL — Flexible Server and Azure HorizonDB).** For large corpora, use the `azure_ai` extension (`azure_ai.generate()`, `azure_ai.extract()`) to run proposals and extraction inside SQL. This needs `azure_ai` allowlisted and configured.
+2. **In-database (managed Azure).** HorizonDB `azure_ai` 2.5.6+ uses `ai.generate()`/`ai.extract()`; verify legacy `azure_ai.*` signatures on other versions and Flexible Server. Confirm a configured model and data-transmission approval.
 
 Pick the agent driven mode unless the dataset is too large to sample and the user is on Azure with `azure_ai` available. State which mode you are using.
 
@@ -56,13 +56,14 @@ ORDER BY random()
 LIMIT 50;
 ```
 
-In-database mode on Azure: prompt the model from SQL to return the ontology JSON.
+On HorizonDB `azure_ai` 2.5.6+, after model-call approval, replace `confirmed_alias` with a verified model alias:
 
 ```sql no-execute
-SELECT azure_ai.generate(
-    'From these support tickets, propose a graph ontology as JSON with '
+SELECT ai.generate(
+    prompt => 'From these support tickets, propose a graph ontology as JSON with '
     || 'node labels, edge types, properties, and a confidence 0..1 per element. '
-    || 'Tickets: ' || string_agg(content, E'\n---\n')
+    || 'Tickets: ' || string_agg(content, E'\n---\n'),
+    model => 'confirmed_alias'
 )
 FROM (SELECT content FROM documents ORDER BY random() LIMIT 50) s;
 ```
@@ -71,7 +72,7 @@ Verify the exact `azure_ai` function signatures against the installed extension 
 
 ## Store the ontology (user owned table)
 
-Persist ontologies in a plain versioned table the user owns. There is no managed ontology store.
+Store scored, versioned proposals in a user-owned table. HorizonDB also registers the execution contract in `ai.graphs`: translate it to node `label`/`identity`/`properties` and edge `label`/`from`/`to` fields, keeping confidence/evidence separate.
 
 ```sql no-execute
 CREATE TABLE IF NOT EXISTS ontology_definitions (
@@ -263,13 +264,13 @@ A high low confidence percentage means the label is ambiguous or too broad. Prop
 1. **[CRITICAL] Auto-finalizing**: Writing the derived ontology into the load process without user approval.
 2. **[HIGH] Hiding uncertainty**: Not surfacing confidence so the user cannot judge the proposal.
 3. **[HIGH] Raw JSON first**: Dumping the ontology as JSON instead of a plain language summary, scored table, and readable relationships makes review hard. Lead with the reader friendly view.
-3. **[HIGH] Depending on unreleased primitives**: Reaching for `ai.suggest_ontology()`, which does not exist yet.
+3. **[HIGH] Inventing ontology inference APIs**: Reaching for undocumented `ai.suggest_ontology()` or treating `ai.create_graph()` registration as automatic ontology derivation.
 4. **[MEDIUM] Skipping refinement**: Treating version 1 as final and ignoring the coverage query.
 
 ## Anti-Hallucination Rules
 
 - Do NOT finalize an ontology without explicit user approval.
-- Do NOT use unreleased `ai.*` pipeline primitives. Use agent-driven analysis or the `azure_ai` extension.
+- Do NOT confuse documented HorizonDB graph construction with ontology inference. Propose and approve first, then register the verified execution contract.
 - Do NOT present derived labels as authoritative. They are proposals grounded in a data sample.
 - Do NOT hide low confidence elements. Flag them for review.
 - Do NOT assume `azure_ai` function signatures. Verify them against the installed version.

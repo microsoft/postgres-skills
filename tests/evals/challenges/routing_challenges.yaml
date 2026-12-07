@@ -332,6 +332,24 @@ routing_challenges:
     difficulty: medium
     notes: "Extract and load phase, distinct from ontology derivation."
 
+  - id: route-graph-pipeline-01
+    query: "Use ai.graph_sink to map our approved department JSON into HorizonDB."
+    expected_skill: "plugin/skills/pg-graph/references/horizondb-graph-pipelines"
+    difficulty: medium
+    notes: "Documented graph sink API routes to HorizonDB-specific construction."
+
+  - id: route-graph-pipeline-02
+    query: "Build a knowledge graph pipeline from our incident documents on HorizonDB."
+    expected_skill: "plugin/skills/pg-graph/references/horizondb-graph-pipelines"
+    difficulty: medium
+    notes: "Natural-language construction request without naming the graph API."
+
+  - id: route-graph-pipeline-03
+    query: "Plot a graph of build durations in our CI pipeline."
+    expected_skill: null
+    difficulty: hard
+    notes: "Charting and build pipelines are not knowledge graph construction."
+
   - id: route-51
     query: "What is a good entity resolution approach to merge duplicate entities before loading the graph?"
     expected_skill: "plugin/skills/pg-graph/references/context-dedup"

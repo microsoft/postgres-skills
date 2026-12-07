@@ -133,3 +133,22 @@ def test_prompt_routing_precision(prompt, should_route, should_not_route, azure_
         if forb in activated:
             errors.append(f"FALSE+: '{forb}' should not activate")
     assert not errors, f"[{prompt}] " + "; ".join(errors)
+
+
+@pytest.mark.parametrize(
+    "prompt,expected",
+    [
+        ("Build a HorizonDB graph pipeline from JSON rows", True),
+        ("Use ai.graph_sink for this approved ontology", True),
+        ("Will ai.deduplicate resolve aliases in my graph?", True),
+        ("Build a knowledge graph pipeline from contracts", True),
+        ("Create a pipeline for vector embeddings", False),
+        ("Plot a graph of build durations in our CI pipeline", False),
+    ],
+)
+def test_graph_pipeline_reference_routing(prompt, expected):
+    graph_routes = _parse_routing_table(
+        ROOT / "plugin" / "skills" / "pg-graph" / "SKILL.md"
+    )
+    activated = _match_prompt_to_routes(prompt, graph_routes)
+    assert ("horizondb-graph-pipelines.md" in activated) is expected
