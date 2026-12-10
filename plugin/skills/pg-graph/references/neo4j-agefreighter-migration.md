@@ -11,10 +11,20 @@ HorizonDB. AGEFreighter migrates graph data and durable identities. Application
 drivers, Neo4j procedures, and the complete query corpus require separate
 compatibility and user-approved remediation work.
 
-Prefer AGEFreighter over hand-written export and load scripts when the source
-and target match its released compatibility boundary. It provides strict
+AGEFreighter is a separately installed open-source command-line data mover,
+not an AGE extension, Azure service, or automatic application converter.
+Before installation, explain why the workflow uses it and show the native
+CSV/bulk-loader alternative. Prefer AGEFreighter when the user wants its
+orchestration features and the source and target match its released
+compatibility boundary. It provides strict
 configuration validation, bounded source profiling, resumable batches, atomic
 replacement, verification, reports, and retained rollback evidence.
+
+For the loader choice, a worked mapping trace, command responsibilities,
+notebook behavior, and failure triage, read
+[Migration transparency and troubleshooting](neo4j-migration-troubleshooting.md)
+before running the workflow. Do not replace an explicitly requested native
+workflow or hide unresolved conversion behavior behind a successful load.
 
 ## Contents
 
@@ -24,6 +34,7 @@ replacement, verification, reports, and retained rollback evidence.
 - Validation, thin-slice pilot, and parallel execution tracks
 - Cypher and application remediation
 - Load strategy, verification, go/no-go, cutover, recovery, and reporting
+- Loader choice, mapping transparency, captured output, and troubleshooting
 
 ## Customer experience contract
 
@@ -90,6 +101,8 @@ translations/
 verification.md
 cutover-runbook.md
 migration-report.md
+diagnostics.md
+command-output/
 ```
 
 `migration-state.yaml` records the interaction mode, current phase, source and
@@ -156,6 +169,11 @@ Resolve `<skill-directory>` as the directory containing the root `pg-graph`
   decision, and cutover runbook.
 - Uses uniquely named immutable command outputs so repeated assessment and
   verification runs do not overwrite earlier evidence.
+- Records command argument arrays, timestamps, elapsed time, exit codes,
+  process errors/signals, truncation, evidence decisions, and output paths in
+  immutable `*.receipt.json` files alongside stdout/stderr `.log` files.
+  Executor failures are captured too. The dashboard links to `diagnostics.md`,
+  which indexes the recorded attempts and tool output.
 - Excludes exactly the migration workspace subtree (and `.git`) from the
   application repository fingerprint. A workspace inside the application
   repository is supported; a workspace equal to or containing that repository
@@ -170,6 +188,20 @@ The runner does not call PostgreSQL MCP, inspect or patch an application
 repository, resolve saved-profile secrets, choose semantic mappings, or switch
 traffic. The agent uses MCP and repository tools for those functions, records
 their reviewed evidence in the runner, and preserves the approval gates.
+
+Generate or refresh a local support index without contacting either database
+or retrying any operation:
+
+```sh
+node <skill-directory>/scripts/neo4j-migration-runner.mjs diagnostics \
+  --workspace .agefreighter-migration/customer-graph
+```
+
+Inspect the matching receipt, `[stdout]` and `[stderr]` log sections, and
+machine-output file before choosing a recovery action. These files can contain
+business data despite credential redaction; review a minimal evidence set
+before sharing. The report does not upload anything. See
+[failure triage](neo4j-migration-troubleshooting.md#when-something-fails).
 
 ### Install and resolve AGEFreighter
 
@@ -967,7 +999,9 @@ Approval needed: <exact critical gate or none>
 ```
 
 Do not collapse an error into a generic failure or silently choose a
-success-shaped fallback.
+success-shaped fallback. Link the failed attempt's receipt, stdout/stderr,
+machine evidence, and local `diagnostics.md`. Generating diagnostics does not
+authorize `resume`, a new `load`, configuration changes, or cleanup.
 
 ## Required final report
 

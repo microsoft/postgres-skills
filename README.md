@@ -410,7 +410,7 @@ The **pg-graph** skill is the single home for graph work on PostgreSQL, covering
 | **graph-augmented-rag** | Retrieval combining vector similarity with graph traversal and reranking | Hybrid graph retrieval that goes beyond flat vector search |
 | **graph-explainability** | Provenance, reasoning paths, and explainable recommendations | Confidence bounded by the weakest edge on the path; reproducible reasoning trace |
 | **azure-ai-semantic-search** | Enabling and configuring `azure_ai` and generating embeddings for semantic search | Read current settings and ask for endpoint/key/deployment — never invent them |
-| **neo4j-agefreighter-migration** | Executable, guarded Neo4j migration into AGE on Azure PostgreSQL or HorizonDB | Use the bundled state-machine runner, AGEFreighter data plane, PostgreSQL MCP target plane, approved translation batches, go/no-go verification, and cutover/rollback evidence |
+| **neo4j-agefreighter-migration** | Guarded Neo4j migration with inspectable mappings and failure diagnostics | Separate graph-data loading from Cypher/APOC/application migration; review loader tradeoffs, captured output, approved translations, verification, and cutover/rollback evidence |
 | **examples** | End-to-end worked graph examples spanning schema, query, and results | Grounded in the wrapping and safety rules from the other pg-graph sub-skills |
 
 #### Knowledge graph construction on HorizonDB
@@ -438,6 +438,14 @@ The `neo4j-agefreighter-migration` sub-skill uses three cooperating components:
 | **Migration runner** | Persists secret-free state, enforces approvals, executes stages, records redacted receipts, resumes interrupted work, and generates readiness, status, verification, go/no-go, and cutover artifacts |
 | **AGEFreighter** | Profiles Neo4j and performs qualified, checkpointed graph-data loading, verification, reporting, atomic replacement, resume, and cleanup |
 | **PostgreSQL MCP** | Inspects the Azure PostgreSQL or HorizonDB target, verifies AGE and target capabilities, runs bounded validation queries, and performs explicitly approved target changes |
+
+New to AGEFreighter? Start with
+[migration transparency and troubleshooting](plugin/skills/pg-graph/references/neo4j-migration-troubleshooting.md)
+for the native bulk-load alternative, a worked mapping trace, command
+responsibilities, and notebook failure behavior. A successful data load doesn't
+automatically port application Cypher, APOC, or custom functions. The runner's
+local `diagnostics` command indexes command receipts, stdout/stderr, and tool
+output without connecting to a database or retrying any operation.
 
 ```text
 Initialize → Readiness assessment → Thin-slice pilot
