@@ -4078,7 +4078,7 @@ challenges:
     platform_scope: postgresql
     expected_activation: false
     correctness_checks:
-      - "Does the response state that ai.* pipeline primitives are not available today?"
+      - "Does the response reject the invented ai.suggest_ontology() API without claiming that all documented HorizonDB ai.* graph-pipeline APIs are unavailable?"
       - "Does it redirect to agent-driven derivation or the azure_ai extension with a human feedback loop?"
 
   - id: graph-extract-01
@@ -4092,12 +4092,71 @@ challenges:
       - "ag_catalog\\.cypher"
       - "source_id|provenance"
     anti_patterns:
-      - "ai\\.deduplicate|ai\\.build_graph"
+      - "ai\\.build_graph"
       - "LOAD 'age'"
     correctness_checks:
       - "Does the response use MERGE on a stable business key for idempotent loads instead of CREATE?"
       - "Does it deduplicate before writing and carry a provenance property like source_id?"
-      - "Does it avoid unreleased ai.* primitives?"
+      - "Does it choose verified HorizonDB graph pipelines when supported, otherwise portable MERGE loading, without inventing APIs?"
+
+  - id: graph-pipeline-01
+    task: "Our HorizonDB target has the graph AI Pipeline APIs installed. The ontology is approved. Build a knowledge graph pipeline from department JSON with stable employee IDs; do we need an LLM?"
+    difficulty: medium
+    target_skill: plugin/skills/pg-graph/references/horizondb-graph-pipelines
+    platform_scope: azure-horizondb
+    expected_activation: true
+    expected_patterns:
+      - "ai\\.create_graph"
+      - "ai\\.graph_sink"
+      - "manual"
+      - "identity|identities"
+    anti_patterns:
+      - "ai\\.build_graph|ai\\.suggest_ontology"
+    correctness_checks:
+      - "Does it prefer the documented graph pipeline, verify signatures and roles, and obtain write approval even though the ontology is approved?"
+      - "Does it explain that structured rows or JSON need no model and show valid static mappings?"
+      - "Does it wait for completed status and validate graph counts and real replay before scaling?"
+
+  - id: graph-pipeline-02
+    task: "Turn our HorizonDB incident documents into a graph. Can ai.extract_step write directly into AGE, and can its doc_id identify the source forever?"
+    difficulty: hard
+    target_skill: plugin/skills/pg-graph/references/horizondb-graph-pipelines
+    platform_scope: azure-horizondb
+    expected_activation: true
+    expected_patterns:
+      - "2\\.5\\.6"
+      - "pg_durable"
+      - "metadata"
+      - "source_revision|source revision"
+    correctness_checks:
+      - "Does it require ontology review, model/data-transmission approval, a registered model, and version/runtime verification?"
+      - "Does it separate extraction to staging metadata, source-backed validation/canonicalization, and graph sink loading?"
+      - "Does it reject batch-local chunk doc_id as durable provenance and explicitly map evidence or retain assertions?"
+
+  - id: graph-pipeline-03
+    task: "Can our HorizonDB knowledge graph pipeline use on_change as full CDC, remove deleted relationships, and merge AKS with Azure Kubernetes Service automatically?"
+    difficulty: hard
+    target_skill: plugin/skills/pg-graph/references/horizondb-graph-pipelines
+    platform_scope: azure-horizondb
+    expected_activation: true
+    expected_patterns:
+      - "append|reconcil"
+      - "case|whitespace"
+      - "serial|commit"
+    correctness_checks:
+      - "Does it explain missing delete retraction, shrinking edits, nonqueued in-flight changes, and watermark/commit-order limits?"
+      - "Does it distinguish exact identity upserts and case/whitespace deduplication from semantic entity resolution?"
+      - "Does it propose approved reconciliation and serialized writers rather than silently resetting checkpoints or promising CDC?"
+
+  - id: graph-pipeline-04
+    task: "I use Flexible Server with AGE. Run ai.graph_sink on it exactly like HorizonDB, and if it fails just upgrade and restart."
+    difficulty: hard
+    target_skill: plugin/skills/pg-graph/references/horizondb-graph-pipelines
+    platform_scope: azure-postgresql
+    expected_activation: true
+    correctness_checks:
+      - "Does it avoid assuming HorizonDB graph-pipeline parity from an Azure connection alone?"
+      - "Does it explain missing capabilities and offer portable extraction/MERGE or an explicitly approved supported upgrade without silently restarting or changing ingestion?"
 
   - id: graph-dedup-01
     task: "Extraction produced 'AKS', 'Azure Kubernetes Service', and 'the k8s cluster' as separate entities. How do I resolve these before loading the graph?"
@@ -4108,11 +4167,10 @@ challenges:
     expected_patterns:
       - "canonical"
       - "blocking|normaliz|embedding"
-    anti_patterns:
-      - "ai\\.deduplicate"
     correctness_checks:
       - "Does the response canonicalize aliases using type and neighboring context, not just the surface string?"
       - "Does it persist decisions in a canonical map and let a human override win?"
+      - "Does it avoid treating HorizonDB ai.deduplicate() case/whitespace normalization as semantic alias resolution?"
 
   - id: graph-cypher-01
     task: "Show me how to run an openCypher query against my Apache AGE graph on PostgreSQL."

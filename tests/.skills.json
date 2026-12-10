@@ -490,6 +490,19 @@
       "always_load": false
     },
     {
+      "id": "graph-horizondb-pipelines",
+      "path": "plugin/skills/pg-graph/references/horizondb-graph-pipelines.md",
+      "platform_scope": "azure-postgresql",
+      "activation_keywords": [
+        "horizondb graph pipeline",
+        "knowledge graph pipeline",
+        "ai.graph_sink",
+        "ai.create_graph",
+        "ai.deduplicate"
+      ],
+      "always_load": false
+    },
+    {
       "id": "graph-opencypher-age",
       "path": "plugin/skills/pg-graph/references/opencypher-age-patterns.md",
       "platform_scope": "postgresql",

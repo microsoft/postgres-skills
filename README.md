@@ -394,14 +394,15 @@ See [Azure HorizonDB](https://learn.microsoft.com/en-us/azure/horizondb/overview
 | **azure-postgresql-extension-lifecycle** | Extension allowlisting on Azure | `azure.extensions` param, `azure_pg_admin` role requirement |
 | **azure-postgresql-upgrades-maintenance** | Major version upgrades, maintenance | MVU is one-way, no skip-version, `--validate-only` pre-check |
 
-### Graph on PostgreSQL — Apache AGE (pg-graph, 11 sub-skills)
+### Graph on PostgreSQL — Apache AGE (pg-graph, 12 sub-skills)
 
-The **pg-graph** skill is the single home for graph work on PostgreSQL, covering the full lifecycle: derive an ontology from your data, build and query the graph, and migrate qualified Neo4j sources into AGE on Azure Database for PostgreSQL or Azure HorizonDB with AGEFreighter. Its bundled deterministic runner persists resumable state, enforces phase and approval gates, validates supported AGEFreighter machine evidence, and produces readiness, verification, cutover, and rollback artifacts. The agent separately coordinates PostgreSQL MCP and repository work.
+The **pg-graph** skill is the single home for graph work on PostgreSQL, covering the full lifecycle: derive an ontology from your data, build and query the graph, and migrate qualified Neo4j sources into AGE on Azure Database for PostgreSQL or Azure HorizonDB with AGEFreighter. On supported **Azure HorizonDB** targets, graph construction now prefers **knowledge graph AI Pipelines (Preview)**: map relational rows or JSON directly into AGE, or extract and validate document facts before loading them through the graph sink. Other PostgreSQL deployments retain portable extraction and `MERGE` loading. For Neo4j migration, the bundled deterministic runner persists resumable state, enforces phase and approval gates, validates supported AGEFreighter machine evidence, and produces readiness, verification, cutover, and rollback artifacts. The agent separately coordinates PostgreSQL MCP and repository work.
 
 | Sub-skill | Helps you with | What the agent learns that LLMs get wrong |
 |-----------|---------------|------------------------------------------|
-| **ontology-derivation** | Deriving a graph ontology from structured or unstructured data with a human feedback loop | Never finalize an ontology without user approval; agent-driven vs `azure_ai` modes; no unreleased `ai.*` primitives |
-| **extract-to-graph** | Extracting, deduplicating, and MERGE-loading entities into AGE from a finalized ontology | Idempotent `MERGE` on stable business keys to avoid duplicate vertices across repeated extraction |
+| **ontology-derivation** | Deriving a graph ontology from structured or unstructured data with a human feedback loop | Human approval before registration; HorizonDB's `ai.create_graph()` registers an ontology, it does not infer one |
+| **extract-to-graph** | Choosing graph construction from a finalized ontology | Prefer verified HorizonDB graph pipelines; retain portable extraction and idempotent `MERGE` on other AGE targets |
+| **[horizondb-graph-pipelines](plugin/skills/pg-graph/references/horizondb-graph-pipelines.md)** | Constructing a knowledge graph with HorizonDB AI Pipelines | `ai.create_graph()` + `ai.graph_sink()`, staged document extraction, stable identities, manual pilots, diagnostics, and append-oriented preview limits |
 | **context-dedup** | Entity resolution and canonicalization of aliases | Blocking for scale, persistent canonical map, resolving via type + graph neighborhood + source snippet |
 | **opencypher-age-patterns** | AGE setup, Cypher wrapping, MATCH/MERGE/CREATE, indexing vertices and edges | Cypher must be wrapped in `ag_catalog.cypher(...)` with a column definition list; `search_path` ordering |
 | **text-to-cypher** | Turning a natural-language question into a validated openCypher query | Ground on schema first, `agtype` casting, no host bind parameters inside `$$...$$`; return full objects + `disp_label` for VS Code graph visualization |
@@ -411,6 +412,22 @@ The **pg-graph** skill is the single home for graph work on PostgreSQL, covering
 | **azure-ai-semantic-search** | Enabling and configuring `azure_ai` and generating embeddings for semantic search | Read current settings and ask for endpoint/key/deployment — never invent them |
 | **neo4j-agefreighter-migration** | Guarded Neo4j migration with inspectable mappings and failure diagnostics | Separate graph-data loading from Cypher/APOC/application migration; review loader tradeoffs, captured output, approved translations, verification, and cutover/rollback evidence |
 | **examples** | End-to-end worked graph examples spanning schema, query, and results | Grounded in the wrapping and safety rules from the other pg-graph sub-skills |
+
+#### Knowledge graph construction on HorizonDB
+
+Start with a human-approved ontology. The skill checks the target service and
+installed APIs, then registers the graph with `ai.create_graph()` and maps data
+with `ai.graph_sink()`. Structured data needs no model. Documents require a
+registered model, `azure_ai` 2.5.6+, `pg_durable`, and a separate extraction and
+validation stage that preserves source evidence before graph loading.
+
+The workflow starts with an explicitly approved manual pilot and checks replay
+and incremental behavior before enabling automatic refresh. Exact identity
+upserts are not semantic entity resolution, and source deletions or shrinking
+edits do not automatically remove old graph facts. See the
+[construction guide](plugin/skills/pg-graph/references/horizondb-graph-pipelines.md)
+for prerequisites, mappings, monitoring, and reconciliation limits. This feature
+does not replace the separate Neo4j data and application migration workflow.
 
 #### Automated Neo4j migration flow
 

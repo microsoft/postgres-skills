@@ -8,6 +8,7 @@ and content-regression guards. Routing/skill expectations are validated against 
 ``tests/.skills.json`` manifest as the source of truth.
 """
 
+import json
 import re
 
 import pytest
@@ -34,6 +35,8 @@ POSITIVE_ROUTING = [
     ("create index strategy for tenant lookups", "advanced-indexing"),
     ("Build an in-database rag pipeline with embeddings", "genai-patterns"),
     ("Should I partition my events table by event_date?", "table-partitioning"),
+    ("Use ai.graph_sink to construct our HorizonDB graph", "graph-horizondb-pipelines"),
+    ("Build a knowledge graph pipeline from these documents", "graph-horizondb-pipelines"),
 ]
 
 
@@ -119,6 +122,32 @@ def test_skills_have_activation_keywords(skills):
 # Phase A: skill content contracts (modernized to current reference style)
 # ---------------------------------------------------------------------------
 SKILL_CONTRACTS = [
+    {
+        "skill_id": "graph-horizondb-pipelines",
+        "required": [
+            r"preview",
+            r"ai\.create_graph",
+            r"ai\.graph_sink",
+            r"ai\.extract_step",
+            r"2\.5\.6",
+            r"pg_durable",
+            r"explicit approval",
+            r"trigger\s*=>\s*'manual'",
+            r"ai\.status",
+            r"ai\.result",
+            r"metadata",
+            r"does not resolve aliases",
+            r"do not retract",
+            r"commit order",
+        ],
+        "forbidden": [r"ai\.build_graph", r"ai\.suggest_ontology"],
+        "required_sections": [
+            "Capability and approval gates",
+            "Unstructured documents",
+            "Verify before scaling",
+        ],
+        "min_sql_blocks": 3,
+    },
     {
         "skill_id": "vector-diskann",
         "required": [
@@ -276,6 +305,57 @@ def test_skill_content_contract(skills, contract):
     assert n_blocks >= contract["min_sql_blocks"], (
         f"{contract['skill_id']} has {n_blocks} SQL blocks "
         f"(min {contract['min_sql_blocks']})"
+    )
+
+
+def test_graph_construction_routes_to_capability_gated_horizondb_path(skills):
+    root = load_skill_content("pg-graph", skills)
+    extraction = load_skill_content("graph-extract-to-graph", skills)
+    ontology = load_skill_content("graph-ontology-derivation", skills)
+    pipeline = load_skill_content("graph-horizondb-pipelines", skills)
+
+    for content in [root, extraction, ontology]:
+        assert "horizondb-graph-pipelines.md" in content
+        assert not re.search(
+            r"(?:Do NOT|does NOT)\s+(?:rely on|use|depend on)\s+unreleased\s+`ai\.\*`",
+            content,
+            I,
+        )
+    assert re.search(r"preferred on supported HorizonDB", extraction, I)
+    assert "portable fallback" in extraction
+    assert "Flexible Server" in extraction
+    assert "An `isAzure` flag alone is insufficient" in pipeline
+    assert "does not infer an ontology" in pipeline
+    assert "not the default HorizonDB construction workflow" in load_skill_content(
+        "graph-examples", skills
+    )
+
+
+def test_horizondb_graph_pilot_mapping_matches_ontology(skills):
+    content = load_skill_content("graph-horizondb-pipelines", skills)
+    assert len(content) // 4 <= 4000
+    blocks = extract_sql_blocks(content)
+    for block in blocks:
+        assert block["no_execute"], "Preview examples must not enter generic DB tests"
+        assert block["sql"].count("(") == block["sql"].count(")")
+        assert ";;" not in block["sql"]
+
+    documents = [
+        json.loads(value)
+        for value in re.findall(r"'(\{.*?\})'::jsonb", content, re.DOTALL)
+    ]
+    source, ontology, mappings = documents
+    nodes = {node["label"]: node for node in ontology["nodes"]}
+    edges = {edge["label"]: edge for edge in ontology["edges"]}
+    for scope in [mappings, *mappings.get("each", [])]:
+        for node in scope.get("nodes", []):
+            assert node["property"] in nodes[node["label"]]["properties"]
+        for edge in scope.get("edges", []):
+            contract = edges[edge["edge_label"]]
+            assert contract["from"] in nodes and contract["to"] in nodes
+    assert all(
+        scope["path"] in source and isinstance(source[scope["path"]], list)
+        for scope in mappings["each"]
     )
 
 

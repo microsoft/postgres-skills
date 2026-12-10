@@ -8,7 +8,7 @@ tags: [azure-ai, azure-openai, embeddings, pgvector, semantic-search, postgresql
 
 ## When to use this skill
 
-Use when a graph task needs semantic text search: seeding graph-augmented retrieval, embedding entity mentions for context aware dedup, or diverse sampling during ontology derivation. On managed Azure Database for PostgreSQL (Flexible Server and Azure HorizonDB), generate embeddings in the database with the `azure_ai` extension instead of shipping text to an external service. Off Azure, generate embeddings with any provider and insert the vectors; only this seed step changes, the graph traversal is identical.
+Use when a graph task needs semantic text search: seeding graph-augmented retrieval, embedding entity mentions for context aware dedup, or diverse sampling during ontology derivation. On managed Azure Database for PostgreSQL (Flexible Server and Azure HorizonDB), invoke embeddings through the `azure_ai` extension; inference can still transmit text to the configured model endpoint and requires approval. Off Azure, generate embeddings with any provider and insert the vectors; only this seed step changes, the graph traversal is identical.
 
 ## Enable the extension
 
@@ -20,6 +20,16 @@ CREATE EXTENSION IF NOT EXISTS vector;
 ```
 
 ## Configure the connection (ask the user, do not guess)
+
+The configuration and embedding examples below describe the legacy API. On
+HorizonDB with `azure_ai` 2.5.6+, use the model registry and documented
+`ai.embed(text => ..., model => ...)` signature after confirming a registered
+embedding model and its dimensions; AI Model Management is another supported
+configuration path. Do not mix legacy settings with the new API or assume
+in-database invocation prevents text from being transmitted to the model endpoint.
+For graph construction, prefer [HorizonDB graph pipelines](horizondb-graph-pipelines.md);
+see the [current AI Functions reference](https://learn.microsoft.com/en-us/azure/horizondb/ai/ai-functions)
+for model configuration.
 
 `azure_ai` calls a configured Azure OpenAI resource. Check what is already set before changing anything:
 
@@ -98,4 +108,4 @@ Each `create_embeddings` call is a network round trip billed per token. Embed in
 - Do NOT assume `azure_ai` function signatures. Verify them against the installed extension version.
 - Do NOT enable extensions with `ALTER SYSTEM` on Azure. Use the allowlist and `CREATE EXTENSION`.
 - Do NOT print or store the subscription key. Prefer the server managed identity where available.
-- Do NOT depend on unreleased `ai.*` primitives. `azure_ai` embeddings and generation are available today.
+- Do NOT treat all `ai.*` APIs as unavailable. Verify service/version and use current HorizonDB functions or the appropriate legacy API.
