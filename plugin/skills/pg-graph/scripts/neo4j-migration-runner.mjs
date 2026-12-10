@@ -496,6 +496,7 @@ function initialState({ migrationName, mode, sourceProfile, targetProfile, repos
       discovery: "discovery-readiness.md",
       readiness: "readiness.md",
       dashboard: "migration-status.md",
+      diagnostics: "diagnostics.md",
       verification: "verification.md",
       cutover: "cutover-runbook.md",
       report: "migration-report.md",
@@ -766,7 +767,9 @@ function defaultRunner(executable, args, options = {}) {
     args,
     status: result.status ?? 1,
     stdout: redact(result.stdout),
-    stderr: redact(result.stderr || result.error?.message),
+    stderr: redact([result.stderr, result.error?.message].filter(Boolean).join("\n")),
+    errorCode: result.error?.code ?? null,
+    signal: result.signal ?? null,
     truncated: Boolean(result.error?.code === "ENOBUFS"),
   };
 }
@@ -860,18 +863,69 @@ function parseMachineOutcome(receipt, command, outputContent) {
 }
 
 async function runCommand(workspace, label, executable, args, runner, command = {}) {
-  const receipt = (runner ?? defaultRunner)(executable, args, { cwd: path.resolve(workspace) });
+  const startedAt = now();
+  const start = performance.now();
+  let result;
+  try {
+    result = (runner ?? defaultRunner)(executable, args, { cwd: path.resolve(workspace) });
+  } catch (error) {
+    result = {
+      status: 1,
+      stdout: error.stdout ?? "",
+      stderr: [error.stderr, error.message].filter(Boolean).join("\n"),
+      errorCode: error.code ?? "RUNNER_ERROR",
+    };
+  }
+  const receipt = {
+    ...result,
+    executable,
+    args,
+    status: result.status ?? 1,
+    stdout: redact(result.stdout),
+    stderr: redact(result.stderr),
+    startedAt,
+    completedAt: now(),
+    durationMs: Math.round(performance.now() - start),
+  };
   let outputContent = null;
   if (command.outputFile) {
     outputContent = await readFile(command.outputFile, "utf8").catch(() => null);
   }
   const evidence = parseMachineOutcome(receipt, command, outputContent);
   const logFile = uniqueOutput(workspace, label, "log");
+  const receiptFile = logFile.replace(/\.log$/, ".receipt.json");
+  const metadata = {
+    schemaVersion: 1,
+    label,
+    executable: redact(executable),
+    args: args.map(redact),
+    startedAt: receipt.startedAt,
+    completedAt: receipt.completedAt,
+    durationMs: receipt.durationMs,
+    exitCode: receipt.status,
+    errorCode: receipt.errorCode ?? null,
+    signal: receipt.signal ?? null,
+    truncated: Boolean(receipt.truncated),
+    evidence: { classification: evidence.classification, outcome: evidence.outcome, detail: evidence.detail },
+    jobId: command.jobId ?? null,
+    logFile: relativeArtifact(workspace, logFile),
+    outputFile: command.outputFile ? relativeArtifact(workspace, command.outputFile) : null,
+    outputAvailable: outputContent !== null,
+  };
   const log = [
     `command: ${executable} ${args.join(" ")}`,
+    `argv: ${JSON.stringify([executable, ...args])}`,
+    `startedAt: ${receipt.startedAt}`,
+    `completedAt: ${receipt.completedAt}`,
+    `durationMs: ${receipt.durationMs}`,
     `exitCode: ${receipt.status}`,
+    `errorCode: ${receipt.errorCode ?? "none"}`,
+    `signal: ${receipt.signal ?? "none"}`,
+    `truncated: ${Boolean(receipt.truncated)}`,
     `evidenceClassification: ${evidence.classification}`,
     `evidenceOutcome: ${evidence.outcome}`,
+    `evidenceDetail: ${evidence.detail ?? "none"}`,
+    `outputFile: ${metadata.outputFile ?? "stdout"}`,
     "",
     "[stdout]",
     receipt.stdout ?? "",
@@ -881,7 +935,13 @@ async function runCommand(workspace, label, executable, args, runner, command = 
     "",
   ].join("\n");
   await atomicWrite(logFile, redact(log));
-  return { ...receipt, evidence, logFile: relativeArtifact(workspace, logFile) };
+  await atomicWrite(receiptFile, `${JSON.stringify(metadata, null, 2)}\n`);
+  return {
+    ...receipt,
+    evidence,
+    logFile: metadata.logFile,
+    receiptFile: relativeArtifact(workspace, receiptFile),
+  };
 }
 
 export async function resolveExecutable(executable, cwd = process.cwd()) {
@@ -952,6 +1012,7 @@ async function runSequence(workspace, state, commands, runner) {
       evidence: receipt.evidence.classification,
       outcome: receipt.evidence.outcome,
       logFile: receipt.logFile,
+      receiptFile: receipt.receiptFile,
     });
     await writeState(workspace, state);
     await renderDashboard(workspace, state);
@@ -1479,8 +1540,89 @@ export async function cleanupMigration(workspace, { runner, jobId = null } = {})
   return { state, receipts };
 }
 
+export async function renderDiagnostics(workspace, suppliedState = null) {
+  const state = suppliedState ?? await readState(workspace);
+  const directory = path.join(path.resolve(workspace), "command-output");
+  const entries = await readdir(directory, { withFileTypes: true }).catch((error) => {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  });
+  const files = entries.filter((entry) => entry.isFile()).map((entry) => entry.name).sort();
+  const cell = (value) => redact(value ?? "not recorded").replaceAll("|", "\\|").replace(/[\r\n]/g, " ");
+  const diagnostics = [
+    "# Neo4j Migration Diagnostics",
+    "",
+    "Local evidence index only. This command does not contact a database, rerun a command, resume a job, or authorize writes.",
+    "",
+    `- Migration status: ${cell(state.status)}`,
+    `- Phase: ${cell(state.phase)}`,
+    `- Active job ID: ${cell(state.agefreighter.jobId)}`,
+    `- Context / runner generation: ${cell(state.agefreighter.context)} / ${state.agefreighter.generation ?? 0}`,
+    `- Active job configuration: ${cell(state.agefreighter.activeJobFile ?? state.jobFile)}`,
+    `- Active job SHA-256: ${cell(state.agefreighter.activeJobDigest ?? state.jobDigest)}`,
+    `- Recorded AGEFreighter version: ${cell(state.agefreighter.binary?.version)}`,
+    `- Recorded executable: ${cell(state.agefreighter.binary?.path)}`,
+    `- Executable SHA-256: ${cell(state.agefreighter.binary?.sha256)}`,
+    `- Graph-data load committed: ${state.agefreighter.completed}`,
+    `- Workload acceptance: ${cell(state.checks["workload-acceptance"].status)}`,
+    `- Blockers: ${cell(state.blockers.join("; ") || "none recorded")}`,
+    `- Next recommended action: ${cell(state.nextAction)}`,
+    `- Rollback state: ${cell(state.rollbackState)}`,
+    "",
+    "A committed graph-data load does not prove Cypher, APOC, custom-function, driver, or application parity. Review application-ledger.md and the workload-acceptance evidence separately.",
+    "",
+    "## Command attempts",
+    "",
+    "Each receipt records the executable and argument array, timestamps, elapsed time, exit code, process error/signal, truncation, and evidence classification. The argument array is not a shell command; review paths, approvals, and side effects before any manual execution.",
+    "",
+    "| Attempt | Exit / process | Evidence | Files |",
+    "| --- | --- | --- | --- |",
+  ];
+  for (const file of files.filter((name) => name.endsWith(".receipt.json"))) {
+    const receiptPath = `command-output/${file}`;
+    try {
+      const receipt = JSON.parse(await readFile(path.join(directory, file), "utf8"));
+      if (receipt.schemaVersion !== 1 || typeof receipt.label !== "string" ||
+          !Array.isArray(receipt.args) || !receipt.evidence) {
+        throw new Error("unsupported receipt");
+      }
+      const output = receipt.outputFile
+        ? `; output: ${cell(receipt.outputFile)} (${receipt.outputAvailable ? "captured" : "not produced"})`
+        : "; result in stdout";
+      diagnostics.push(
+        `| ${cell(receipt.startedAt)} ${cell(receipt.label)} (${cell(receipt.durationMs)} ms) | ${cell(receipt.exitCode)} / ${cell(receipt.errorCode ?? receipt.signal ?? "none")} | ${cell(receipt.evidence.classification)}: ${cell(receipt.evidence.outcome)}; ${cell(receipt.evidence.detail ?? "no additional detail")} | [receipt](${receiptPath})${output} |`,
+      );
+    } catch {
+      diagnostics.push(`| ${cell(file)} | unknown | unreadable or unsupported receipt; do not infer success | [receipt](${receiptPath}) |`);
+    }
+  }
+  if (!files.some((name) => name.endsWith(".receipt.json"))) {
+    diagnostics.push("| No structured receipts | not recorded | No command attempted yet, or workspace predates structured receipts. | Review available output below. |");
+  }
+  diagnostics.push(
+    "",
+    "## Captured output",
+    "",
+    "Open the matching .log for separate [stdout] and [stderr] sections. JSON output files contain the tool's machine evidence, not a transcript of every internal SQL statement or per-record transformation.",
+    "",
+    ...files.filter((name) => !name.endsWith(".receipt.json")).map((file) => `- [${cell(file)}](command-output/${encodeURIComponent(file)})`),
+    "",
+    "## Safe next steps",
+    "",
+    "1. Match the failed command and job ID to its receipt, stdout/stderr log, and machine output. Distinguish a nonzero process exit from missing, malformed, incomplete, or truncated evidence.",
+    "2. Review the approved mapping and application ledger to identify whether the problem is source extraction, target permissions/loading, data conversion, or application compatibility.",
+    "3. Inspect live job status only under the approved access scope. Resume only after reconciling checkpoints, source/configuration/binary identity, and approvals; never rerun load just to reproduce an error.",
+    "4. Review and minimize evidence before sharing. Logs and tool reports can contain query text, identifiers, hosts, paths, or business data despite credential redaction. Nothing is uploaded automatically; do not attach the entire workspace.",
+    "",
+  );
+  const report = `${diagnostics.join("\n")}\n`;
+  await atomicWrite(path.join(path.resolve(workspace), "diagnostics.md"), report);
+  return report;
+}
+
 export async function renderDashboard(workspace, suppliedState = null) {
   const state = suppliedState ?? await readState(workspace);
+  await renderDiagnostics(workspace, state);
   const dashboard = [
     "# Neo4j Migration Status",
     "",
@@ -1497,6 +1639,7 @@ export async function renderDashboard(workspace, suppliedState = null) {
     `- Approval needed: ${nextApproval(state)}`,
     `- Resume: ${resumeText(state)}`,
     `- Rollback state: ${state.rollbackState}`,
+    "- Diagnostics and captured output: [diagnostics.md](diagnostics.md)",
     "",
   ].join("\n");
   await atomicWrite(path.join(path.resolve(workspace), state.artifacts.dashboard), dashboard);
@@ -1558,7 +1701,7 @@ function usage() {
   neo4j-migration-runner cutover-plan --workspace PATH --rpo TEXT --rto TEXT --downtime TEXT --strategy TEXT --traffic-switch TEXT --rollback-window TEXT
   neo4j-migration-runner record-cutover --workspace PATH --outcome completed|rolled-back|failed --evidence TEXT
   neo4j-migration-runner record-observation --workspace PATH --evidence TEXT --rollback-window-satisfied
-  neo4j-migration-runner cleanup|dashboard --workspace PATH`;
+  neo4j-migration-runner cleanup|dashboard|diagnostics --workspace PATH`;
 }
 
 export async function main(argv = process.argv.slice(2)) {
@@ -1642,6 +1785,8 @@ export async function main(argv = process.argv.slice(2)) {
       return cleanupMigration(workspace, { jobId: options.job_id });
     case "dashboard":
       return renderDashboard(workspace);
+    case "diagnostics":
+      return renderDiagnostics(workspace);
     default:
       throw new Error(usage());
   }
