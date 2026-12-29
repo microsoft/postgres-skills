@@ -26,6 +26,10 @@ I = re.IGNORECASE
 # Positive routing — prompts should activate the intended current skill
 # ---------------------------------------------------------------------------
 POSITIVE_ROUTING = [
+    ("Open Postgres Explorer", "postgres-explorer"),
+    ("Open PostgreSQL Object Explorer in VS Code", "postgres-explorer"),
+    ("Open Postgres Explorer using MCP Apps in Grok Build", "postgres-explorer"),
+    ("Show my Postgres query results in the side pane", "postgres-explorer"),
     ("My query is slow, how do I optimize it?", "query-performance"),
     ("Set up row level security for multi-tenant", "row-level-security"),
     ("How do I install pgvector extension on azure?", "extension-lifecycle"),
