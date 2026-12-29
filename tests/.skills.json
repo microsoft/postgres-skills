@@ -38,6 +38,21 @@
       "references_dir": "plugin/skills/postgresql-best-practices/references/"
     },
     {
+      "id": "postgres-explorer",
+      "path": "plugin/skills/postgres-explorer/SKILL.md",
+      "platform_scope": "postgresql",
+      "activation_keywords": [
+        "postgres explorer",
+        "postgresql object explorer",
+        "postgres object explorer",
+        "browse postgresql schemas",
+        "preview postgres table",
+        "postgres query results",
+        "run postgres query"
+      ],
+      "always_load": false
+    },
+    {
       "id": "vector-search",
       "path": "plugin/skills/postgresql-best-practices/references/postgresql-vector-search.md",
       "platform_scope": "postgresql",
